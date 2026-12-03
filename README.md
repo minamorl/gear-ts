@@ -176,8 +176,6 @@ application work until you register application programs in `src/bin/host.ts` an
 build your deployment. It is a starting point for an application host, not a
 remotely configurable workflow service. It does not expose an HTTP server.
 
-[Linux deployment instructions](https://github.com/minamorl/gear-ts/blob/main/deploy/README.md)
-cover the user systemd service, immutable releases, health checks, and rollback.
 The host's wall-clock log timestamps are separate from the execution clock.
 
 ## Development
