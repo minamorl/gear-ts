@@ -1,70 +1,69 @@
-import type { CronSchedule, CronSpec } from "./types.ts";
+// Cron times: five fields (minute hour day-of-month month day-of-week) in a time zone.
+import type { CronSpec, Missed, Overlap } from "./types.ts";
 
-type Field = { readonly values: ReadonlySet<number>; readonly any: boolean };
-type Expr = {
-  readonly minute: Field;
-  readonly hour: Field;
-  readonly day: Field;
-  readonly month: Field;
-  readonly weekday: Field;
-};
+export interface CronFields {
+  readonly minute: ReadonlySet<number>;
+  readonly hour: ReadonlySet<number>;
+  readonly dom: ReadonlySet<number>;
+  readonly month: ReadonlySet<number>;
+  readonly dow: ReadonlySet<number>;
+  readonly domAny: boolean;
+  readonly dowAny: boolean;
+}
 
-const BOUNDS: readonly (readonly [number, number])[] = [
-  [0, 59],
-  [0, 23],
-  [1, 31],
-  [1, 12],
-  [0, 7],
-];
-
-const MINUTE = 60_000;
-const SCAN_LIMIT = 366 * 24 * 60;
-
-function parseField(text: string, [lo, hi]: readonly [number, number]): Field {
-  const values = new Set<number>();
+function field(
+  text: string,
+  min: number,
+  max: number,
+  what: string,
+): Set<number> {
+  const out = new Set<number>();
   for (const part of text.split(",")) {
-    const [range, stepText] = part.split("/");
-    const step = stepText === undefined ? 1 : Number(stepText);
-    if (range === undefined || !Number.isInteger(step) || step < 1)
-      throw new TypeError(`invalid cron field "${text}"`);
-    let from = lo;
-    let to = hi;
-    if (range !== "*") {
-      const [a, b] = range.split("-");
-      from = Number(a);
-      to = b === undefined ? (stepText === undefined ? from : hi) : Number(b);
+    const m = /^(\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part);
+    if (!m) throw new Error(`cron ${what}: cannot read "${part}"`);
+    const lo = m[1] === "*" ? min : Number(m[2]);
+    const hi =
+      m[1] === "*"
+        ? max
+        : m[3] === undefined
+          ? m[4]
+            ? max
+            : lo
+          : Number(m[3]);
+    const step = m[4] === undefined ? 1 : Number(m[4]);
+    if (lo < min || hi > max || lo > hi || step < 1) {
+      throw new Error(`cron ${what}: "${part}" is outside ${min}-${max}`);
     }
-    if (
-      !Number.isInteger(from) ||
-      !Number.isInteger(to) ||
-      from < lo ||
-      to > hi ||
-      from > to
-    )
-      throw new TypeError(`invalid cron field "${text}"`);
-    for (let v = from; v <= to; v += step) values.add(v);
+    for (let v = lo; v <= hi; v += step) out.add(v);
   }
-  return { values, any: text === "*" };
+  return out;
 }
 
-/** Parse a five-field cron expression: minute hour day-of-month month day-of-week. */
-export function parseCron(at: string): Expr {
-  const fields = at.trim().split(/\s+/);
-  if (fields.length !== 5)
-    throw new TypeError(`cron expression needs five fields: "${at}"`);
-  const [minute, hour, day, month, weekday] = fields.map((f, i) =>
-    parseField(f, BOUNDS[i] as readonly [number, number]),
-  ) as [Field, Field, Field, Field, Field];
-  if (weekday.values.has(7)) {
-    const values = new Set(weekday.values);
-    values.add(0);
-    values.delete(7);
-    return { minute, hour, day, month, weekday: { ...weekday, values } };
+export function parseCron(at: string): CronFields {
+  const parts = at.trim().split(/\s+/);
+  if (parts.length !== 5) {
+    throw new Error(`cron needs five fields, got "${at}"`);
   }
-  return { minute, hour, day, month, weekday };
+  const [mi, h, dom, mo, dow] = parts as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  const dowSet = field(dow, 0, 7, "day-of-week");
+  if (dowSet.delete(7)) dowSet.add(0);
+  return {
+    minute: field(mi, 0, 59, "minute"),
+    hour: field(h, 0, 23, "hour"),
+    dom: field(dom, 1, 31, "day-of-month"),
+    month: field(mo, 1, 12, "month"),
+    dow: dowSet,
+    domAny: dom === "*",
+    dowAny: dow === "*",
+  };
 }
 
-const formatters = new Map<string, Intl.DateTimeFormat>();
 const WEEKDAYS: Record<string, number> = {
   Sun: 0,
   Mon: 1,
@@ -75,78 +74,101 @@ const WEEKDAYS: Record<string, number> = {
   Sat: 6,
 };
 
-function formatter(tz: string): Intl.DateTimeFormat {
-  let f = formatters.get(tz);
-  if (f === undefined) {
-    f = new Intl.DateTimeFormat("en-US", {
-      timeZone: tz,
-      hourCycle: "h23",
-      month: "numeric",
-      day: "numeric",
-      hour: "numeric",
-      minute: "numeric",
-      weekday: "short",
-    });
-    formatters.set(tz, f);
-  }
-  return f;
+function localParts(fmt: Intl.DateTimeFormat, t: number) {
+  const p: Record<string, string> = {};
+  for (const { type, value } of fmt.formatToParts(t)) p[type] = value;
+  return {
+    month: Number(p.month),
+    day: Number(p.day),
+    hour: Number(p.hour) % 24,
+    minute: Number(p.minute),
+    weekday: WEEKDAYS[p.weekday ?? ""] ?? 0,
+  };
 }
 
-/** Whether the minute starting at `time` (UTC ms) matches the expression in zone `tz`. */
-export function matches(expr: Expr, tz: string, time: number): boolean {
-  const parts: Record<string, string> = {};
-  for (const p of formatter(tz).formatToParts(time)) parts[p.type] = p.value;
-  const minute = Number(parts.minute);
-  const hour = Number(parts.hour);
-  const day = Number(parts.day);
-  const month = Number(parts.month);
-  const weekday = WEEKDAYS[parts.weekday ?? ""] ?? -1;
-  if (!expr.minute.values.has(minute) || !expr.hour.values.has(hour))
-    return false;
-  if (!expr.month.values.has(month)) return false;
-  const dayOk = expr.day.values.has(day);
-  const weekdayOk = expr.weekday.values.has(weekday);
-  if (expr.day.any || expr.weekday.any)
-    return (expr.day.any || dayOk) && (expr.weekday.any || weekdayOk);
-  return dayOk || weekdayOk;
+function formatter(tz: string | undefined): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: tz ?? "UTC",
+    hourCycle: "h23",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    weekday: "short",
+  });
 }
 
-/**
- * Due minutes in the window (from, to]: the latest one, and whether an earlier one exists.
- * The scan is bounded to one year; a longer window reports earlier = true.
- */
-export function dueIn(
-  expr: Expr,
-  tz: string,
-  from: number,
-  to: number,
-): { readonly latest: number | null; readonly earlier: boolean } {
-  let latest: number | null = null;
-  let scanned = 0;
-  for (
-    let m = Math.floor(to / MINUTE) * MINUTE;
-    m > from;
-    m -= MINUTE, scanned++
-  ) {
-    if (scanned >= SCAN_LIMIT) return { latest, earlier: true };
-    if (matches(expr, tz, m)) {
-      if (latest !== null) return { latest, earlier: true };
-      latest = m;
+const MINUTE = 60_000;
+
+/** The first cron time strictly after `after` (epoch ms). */
+export function nextFire(spec: CronSpec, after: number): number {
+  const c = parseCron(spec.at);
+  const fmt = formatter(spec.tz);
+  let t = Math.floor(after / MINUTE) * MINUTE + MINUTE;
+  for (let i = 0; i < 200_000; i++) {
+    const p = localParts(fmt, t);
+    const dayOk =
+      c.domAny && c.dowAny
+        ? true
+        : c.domAny
+          ? c.dow.has(p.weekday)
+          : c.dowAny
+            ? c.dom.has(p.day)
+            : c.dom.has(p.day) || c.dow.has(p.weekday);
+    if (!c.month.has(p.month) || !dayOk) {
+      t += (24 * 60 - (p.hour * 60 + p.minute)) * MINUTE;
+    } else if (!c.hour.has(p.hour)) {
+      t += (60 - p.minute) * MINUTE;
+    } else if (!c.minute.has(p.minute)) {
+      t += MINUTE;
+    } else {
+      return t;
     }
   }
-  return { latest, earlier: false };
+  throw new Error(`cron "${spec.at}" has no time in reach`);
 }
 
-/** Validate and complete a cron spec with its defaults (overlap skip, missed discard, UTC). */
-export function schedule(spec: CronSpec): CronSchedule {
-  parseCron(spec.at);
-  const tz = spec.tz ?? "UTC";
-  formatter(tz);
-  const overlap = spec.overlap ?? "skip";
-  const missed = spec.missed ?? "discard";
-  if (!["skip", "queue_once", "parallel"].includes(overlap))
-    throw new TypeError(`invalid overlap "${overlap}"`);
-  if (!["run_once_on_wake", "discard"].includes(missed))
-    throw new TypeError(`invalid missed "${missed}"`);
-  return { at: spec.at, tz, overlap, missed };
+/** How late a wake may be and still count as on time. */
+export const ON_TIME_MS = MINUTE;
+
+/**
+ * What to do at `now`, given the last time this schedule was looked at. A time
+ * passed long ago is a missed time: run once on wake, or discard (the default).
+ */
+export function due(
+  spec: CronSpec,
+  lastSeen: number,
+  now: number,
+): { readonly fire: boolean; readonly missed: number; readonly next: number } {
+  let missed = 0;
+  let onTime = false;
+  let t = nextFire(spec, lastSeen);
+  for (let i = 0; t <= now && i < 100_000; i++) {
+    if (t >= now - ON_TIME_MS) onTime = true;
+    else missed++;
+    t = nextFire(spec, t);
+  }
+  const policy: Missed = spec.missed ?? "discard";
+  return {
+    fire: onTime || (missed > 0 && policy === "run_once_on_wake"),
+    missed,
+    next: t,
+  };
+}
+
+/** What a firing does while earlier runs of the same schedule are in flight. */
+export function overlapDecision(
+  overlap: Overlap | undefined,
+  inFlight: number,
+  queued: boolean,
+): "start" | "skip" | "queue" {
+  if (inFlight === 0) return "start";
+  switch (overlap ?? "skip") {
+    case "parallel":
+      return "start";
+    case "queue_once":
+      return queued ? "skip" : "queue";
+    case "skip":
+      return "skip";
+  }
 }

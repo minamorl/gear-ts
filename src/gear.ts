@@ -1,269 +1,274 @@
-import { schedule } from "./cron.ts";
-import type {
-  AnyGear,
-  CronSpec,
-  Gear,
-  InputOf,
-  Io,
-  Node,
-  OutputOf,
-  Shape,
-  Step,
-  Tick,
-} from "./types.ts";
+// The gear value and the two nodes gear puts in a berylx tree: cron and on.
+// Composition (then, par, When, Catch, rescue) is berylx's own.
+import {
+  AsyncTask,
+  Branch,
+  Catch,
+  Parallel,
+  Rescue,
+  Sequence,
+  defineEffect,
+  type AsyncTaskInput,
+  type AsyncTaskOutput,
+  type BerylxNode,
+  type Focus,
+  type Result,
+  type Task,
+  type TaskInput,
+  type TaskOutput,
+} from "@minamorl/berylx";
+import { parseCron } from "./cron.ts";
+import type { CronSpec, Gear } from "./types.ts";
 
-const KINDS = new Set(["machine", "seq", "par", "cron", "on", "noop"]);
+/** The input type of a node: the lay type S. */
+export type NodeInput<N> =
+  N extends Task<any, any>
+    ? TaskInput<N>
+    : N extends AsyncTask<any, any>
+      ? AsyncTaskInput<N>
+      : N extends BerylxNode<infer S>
+        ? S
+        : never;
 
-/** Whether a value is a gear (a composition-tree node). */
-export function isGear(value: unknown): value is AnyGear {
+/** The output type of a node: R for a task, S for a composition. */
+export type NodeOutput<N> =
+  N extends Task<any, any>
+    ? TaskOutput<N>
+    : N extends AsyncTask<any, any>
+      ? AsyncTaskOutput<N>
+      : N extends BerylxNode<infer S>
+        ? S
+        : never;
+
+export function isGear(value: unknown): value is Gear<unknown, unknown> {
   return (
-    typeof value === "object" &&
     value !== null &&
-    KINDS.has((value as { gear?: unknown }).gear as string)
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "gear" &&
+    isNode((value as { node?: unknown }).node)
   );
 }
 
-/** The gear that does nothing: the unit of seq. */
-export const noop: Gear<any, any> = Object.freeze({ gear: "noop" });
+export function isNode(value: unknown): value is BerylxNode<any> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { call?: unknown }).call === "function" &&
+    typeof (value as { nodes?: unknown }).nodes === "function"
+  );
+}
 
-/** A state machine: the smallest unit. step returns { done } or { next }. */
-export function machine<I, S, O>(def: {
-  readonly parse?: (raw: unknown) => I;
-  readonly init: (input: I) => S;
-  readonly step: (
-    state: S,
-    event: Tick,
-    io: Io,
-  ) => Step<S, O> | PromiseLike<Step<S, O>>;
-}): Gear<I, O> {
-  return Object.freeze({
-    gear: "machine",
-    parse: def.parse,
-    init: def.init as (input: never) => unknown,
-    step: def.step as (state: never, event: Tick, io: Io) => unknown,
+/**
+ * Put a berylx node in a container. `parse` reads values that come from outside;
+ * without it the gear refuses outside input. A gear given a gear flattens to one gear.
+ */
+export function gear<I, O>(
+  inner: Gear<I, O>,
+  options?: { readonly parse?: (raw: unknown) => I },
+): Gear<I, O>;
+export function gear<N extends BerylxNode<any>, P extends NodeInput<N>>(
+  node: N,
+  options: { readonly parse: (raw: unknown) => P },
+): Gear<P, NodeOutput<N>>;
+export function gear<N extends BerylxNode<any>>(
+  node: N,
+): Gear<NodeInput<N>, NodeOutput<N>>;
+export function gear(
+  value: BerylxNode<any> | Gear<unknown, unknown>,
+  options: { readonly parse?: (raw: unknown) => unknown } = {},
+): Gear<unknown, unknown> {
+  const node = isGear(value) ? value.node : value;
+  const parse = options.parse ?? (isGear(value) ? value.parse : undefined);
+  if (!isNode(node)) {
+    throw new TypeError("gear() needs a berylx node or a gear");
+  }
+  return Object.freeze(
+    parse === undefined
+      ? { kind: "gear" as const, node }
+      : { kind: "gear" as const, node, parse },
+  );
+}
+
+/**
+ * Merge gears into one gear (not a gear of gears): their nodes run in parallel
+ * through berylx's par. The merged gear keeps a parse only when every gear that
+ * has one shares the same function.
+ */
+export function merge<I, O>(
+  first: Gear<I, O>,
+  ...rest: readonly Gear<I, O>[]
+): Gear<I, O> {
+  const gears = [first, ...rest];
+  const node =
+    gears.length === 1
+      ? first.node
+      : gears
+          .slice(1)
+          .reduce<BerylxNode<any>>((acc, g) => acc.par(g.node), first.node);
+  const parses = [...new Set(gears.flatMap((g) => (g.parse ? [g.parse] : [])))];
+  return parses.length === 1
+    ? (gear(node as BerylxNode<I>, { parse: parses[0]! }) as unknown as Gear<
+        I,
+        O
+      >)
+    : (gear(node as BerylxNode<I>) as unknown as Gear<I, O>);
+}
+
+// --- cron and on ----------------------------------------------------------
+
+export type GearNodeMeta =
+  | {
+      readonly kind: "cron";
+      readonly spec: CronSpec;
+      readonly child: BerylxNode<any>;
+    }
+  | {
+      readonly kind: "on";
+      readonly site: string;
+      readonly child: BerylxNode<any>;
+    };
+
+const META = Symbol.for("@minamorl/gear/node");
+
+export function metaOf(node: unknown): GearNodeMeta | undefined {
+  return node !== null && typeof node === "object"
+    ? ((node as Record<symbol, unknown>)[META] as GearNodeMeta | undefined)
+    : undefined;
+}
+
+/** Internal control effects: the run's handlers interpret them. Never journaled. */
+export interface ControlPayload {
+  readonly node: BerylxNode<any>;
+  readonly focus: Focus<any, []>;
+}
+const passResult = async (raw: unknown): Promise<Result> =>
+  (await raw) as Result;
+export const CRON = defineEffect<Promise<Result>, ControlPayload>(
+  "gear.control.cron",
+  passResult,
+);
+export const ON = defineEffect<Promise<Result>, ControlPayload>(
+  "gear.control.on",
+  passResult,
+);
+
+function control<S>(
+  name: string,
+  effect: typeof CRON,
+  meta: GearNodeMeta,
+): AsyncTask<S, S> {
+  const node: AsyncTask<S, S> = AsyncTask.of<S, S>(
+    name,
+    (focus, io): Promise<Result> => io.perform(effect, { node, focus }),
+  );
+  Object.defineProperty(node, META, { value: meta });
+  return node;
+}
+
+function unwrap<S>(value: BerylxNode<S> | Gear<S, unknown>): BerylxNode<S> {
+  return isGear(value) ? value.node : (value as BerylxNode<S>);
+}
+
+/**
+ * A cron node in a berylx tree. Run directly, it runs its child once; reached in
+ * a service, it arms a schedule that runs the child at each time.
+ */
+export function cron<S>(
+  spec: CronSpec,
+  child: BerylxNode<S> | Gear<S, unknown>,
+): AsyncTask<S, S> {
+  parseCron(spec.at);
+  if (spec.tz !== undefined) {
+    new Intl.DateTimeFormat("en-US", { timeZone: spec.tz });
+  }
+  return control<S>(`cron(${spec.at})`, CRON, {
+    kind: "cron",
+    spec: Object.freeze({ ...spec }),
+    child: unwrap(child),
   });
 }
 
-/** A one-step gear: a state machine whose only step returns run's value. */
-export function gear<I, O>(def: {
-  readonly parse: (raw: unknown) => I;
-  readonly run: (input: I, io: Io) => O | PromiseLike<O>;
-}): Gear<I, Awaited<O>>;
-export function gear<I, O>(def: {
-  readonly run: (input: I, io: Io) => O | PromiseLike<O>;
-}): Gear<I, Awaited<O>>;
-export function gear<I, O>(def: {
-  readonly parse?: (raw: unknown) => I;
-  readonly run: (input: I, io: Io) => O | PromiseLike<O>;
-}): Gear<I, Awaited<O>> {
-  const body = {
-    init: (input: I) => input,
-    step: async (input: I, _event: Tick, io: Io) => ({
-      done: await def.run(input, io),
-    }),
+/**
+ * An on node in a berylx tree: the child runs on the named site as a separate
+ * run, recorded in this run as one effect. The innermost site wins.
+ */
+export function on<S>(
+  site: string,
+  child: BerylxNode<S> | Gear<S, unknown>,
+): AsyncTask<S, S> {
+  const node = unwrap(child);
+  if (metaOf(node)?.kind === "on") {
+    return node as AsyncTask<S, S>;
+  }
+  return control<S>(`on(${site})`, ON, { kind: "on", site, child: node });
+}
+
+// --- the composition tree ------------------------------------------------
+
+/** Children of a node in a fixed order; addresses in the tree are index paths. */
+export function children(node: BerylxNode<any>): readonly BerylxNode<any>[] {
+  const meta = metaOf(node);
+  if (meta) return [meta.child];
+  if (node instanceof Sequence) return node.steps;
+  if (node instanceof Parallel) return node.branches;
+  if (node instanceof Branch) return node.arms.map((arm) => arm.body);
+  if (node instanceof Rescue) {
+    return isNode(node.handler) ? [node.body, node.handler] : [node.body];
+  }
+  if (node instanceof Catch) return isNode(node.handler) ? [node.handler] : [];
+  return [];
+}
+
+/** The first path at which each node appears. */
+export function indexTree(
+  root: BerylxNode<any>,
+): ReadonlyMap<BerylxNode<any>, readonly number[]> {
+  const index = new Map<BerylxNode<any>, readonly number[]>();
+  const visit = (node: BerylxNode<any>, path: readonly number[]) => {
+    if (index.has(node)) return;
+    index.set(node, path);
+    children(node).forEach((c, i) => visit(c, [...path, i]));
   };
-  return def.parse === undefined
-    ? machine(body)
-    : machine({ ...body, parse: def.parse });
+  visit(root, []);
+  return index;
 }
 
-function flatten(kind: "seq", parts: readonly Node[]): Node[] {
-  const out: Node[] = [];
-  for (const part of parts) {
-    if (part.gear === kind) out.push(...part.parts);
-    else if (part.gear !== "noop") out.push(part);
-  }
-  return out;
-}
-
-/** Run gears one after another; each output feeds the next input. Nested seq flattens; noop vanishes. */
-export function seq(): Gear<any, any>;
-export function seq<A, B>(a: Gear<A, B>): Gear<A, B>;
-export function seq<A, B, C>(a: Gear<A, B>, b: Gear<B, C>): Gear<A, C>;
-export function seq<A, B, C, D>(
-  a: Gear<A, B>,
-  b: Gear<B, C>,
-  c: Gear<C, D>,
-): Gear<A, D>;
-export function seq<A, B, C, D, E>(
-  a: Gear<A, B>,
-  b: Gear<B, C>,
-  c: Gear<C, D>,
-  d: Gear<D, E>,
-): Gear<A, E>;
-export function seq<A, B, C, D, E, F>(
-  a: Gear<A, B>,
-  b: Gear<B, C>,
-  c: Gear<C, D>,
-  d: Gear<D, E>,
-  e: Gear<E, F>,
-): Gear<A, F>;
-export function seq<A, B, C, D, E, F, G>(
-  a: Gear<A, B>,
-  b: Gear<B, C>,
-  c: Gear<C, D>,
-  d: Gear<D, E>,
-  e: Gear<E, F>,
-  f: Gear<F, G>,
-): Gear<A, G>;
-export function seq(...parts: readonly Node[]): Node {
-  const flat = flatten("seq", parts);
-  if (flat.length === 0) return noop;
-  if (flat.length === 1) return flat[0] as Node;
-  return Object.freeze({ gear: "seq", parts: Object.freeze(flat) });
-}
-
-type Intersect<U> = (U extends unknown ? (u: U) => void : never) extends (
-  i: infer I,
-) => void
-  ? I
-  : never;
-
-/** Run gears side by side on the same input; every branch is awaited. The output is the tuple of outputs. */
-export function par<const G extends readonly AnyGear[]>(
-  ...parts: G
-): Gear<
-  Intersect<InputOf<G[number]>>,
-  { -readonly [K in keyof G]: OutputOf<G[K]> }
-> {
-  return Object.freeze({
-    gear: "par",
-    parts: Object.freeze([...parts]),
-  }) as Node as Gear<
-    Intersect<InputOf<G[number]>>,
-    { -readonly [K in keyof G]: OutputOf<G[K]> }
-  >;
-}
-
-/** A schedule node. A service fires the body on the schedule; running it directly fires it once. */
-export function cron<I, O>(spec: CronSpec, body: Gear<I, O>): Gear<I, O> {
-  return Object.freeze({ gear: "cron", schedule: schedule(spec), body });
-}
-
-/** Name the machine a subtree runs on. The innermost on wins. */
-export function on<I, O>(site: string, body: Gear<I, O>): Gear<I, O> {
-  if (typeof site !== "string" || site === "")
-    throw new TypeError("site must be a non-empty string");
-  if (body.gear === "on") return body;
-  return Object.freeze({ gear: "on", site, body });
-}
-
-/** The code-free outline of a tree. */
-export function shape(node: Node): Shape {
-  switch (node.gear) {
-    case "machine":
-    case "noop":
-      return { gear: node.gear };
-    case "seq":
-    case "par":
-      return { gear: node.gear, parts: node.parts.map(shape) };
-    case "cron":
-      return {
-        gear: "cron",
-        schedule: node.schedule,
-        body: shape(node.body),
-      };
-    case "on":
-      return { gear: "on", site: node.site, body: shape(node.body) };
-  }
-}
-
-/** Children in address order. cron and on have their body at index 0. */
-export function children(node: Node): readonly Node[] {
-  switch (node.gear) {
-    case "seq":
-    case "par":
-      return node.parts;
-    case "cron":
-    case "on":
-      return [node.body];
-    default:
-      return [];
-  }
-}
-
-/** Follow an address from a root. */
-export function at(root: Node, address: readonly number[]): Node | undefined {
-  let node: Node | undefined = root;
-  for (const index of address) {
-    if (node === undefined) return undefined;
-    node = children(node)[index];
+export function nodeAt(
+  root: BerylxNode<any>,
+  path: readonly number[],
+): BerylxNode<any> | undefined {
+  let node: BerylxNode<any> | undefined = root;
+  for (const i of path) {
+    node = node === undefined ? undefined : children(node)[i];
   }
   return node;
 }
 
-const ENTRY: unique symbol = Symbol("gear.entry");
-
 /**
- * Outside input admitted at a par entry: each branch parsed the raw value itself,
- * so each branch receives its own parsed value. `raw` is what crosses a journal or a machine.
+ * Siblings of a parallel node that place the same node on different sites.
+ * Gear does not run it on both silently; such a tree is refused.
  */
-export type Entry = {
-  readonly [ENTRY]: true;
-  readonly raw: unknown;
-  readonly values: readonly unknown[];
-};
-
-function entry(raw: unknown, values: readonly unknown[]): Entry {
-  return Object.freeze({ [ENTRY]: true as const, raw, values });
-}
-
-export function isEntry(value: unknown): value is Entry {
-  return typeof value === "object" && value !== null && ENTRY in value;
-}
-
-/** The value that leaves the process for an input: the raw outside value for an entry. */
-export function portable(value: unknown): unknown {
-  return isEntry(value) ? value.raw : value;
-}
-
-/**
- * Check a value entering from outside (service, CLI, another machine) with the entry gear's parse.
- * A tree whose entry has no parse refuses outside input. At a par entry every branch parses
- * the value, and every branch later receives its own parsed value.
- */
-export function admitInput(
-  node: Node,
-  raw: unknown,
-):
-  | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly code: string; readonly message: string } {
-  switch (node.gear) {
-    case "machine":
-      if (node.parse === undefined)
+export function placementConflict(
+  root: BerylxNode<any>,
+): { readonly sites: readonly string[]; readonly node: string } | undefined {
+  for (const node of indexTree(root).keys()) {
+    if (!(node instanceof Parallel)) continue;
+    const seen = new Map<BerylxNode<any>, string>();
+    for (const branch of node.branches) {
+      const meta = metaOf(branch);
+      if (meta?.kind !== "on") continue;
+      const other = seen.get(meta.child);
+      if (other !== undefined && other !== meta.site) {
         return {
-          ok: false,
-          code: "no_parse",
-          message: "this gear has no parse and accepts no outside input",
-        };
-      try {
-        return { ok: true, value: node.parse(raw) };
-      } catch (error) {
-        return {
-          ok: false,
-          code: "input_rejected",
-          message: error instanceof Error ? error.message : String(error),
+          sites: [other, meta.site],
+          node: meta.child
+            .nodes()
+            .map((n) => n.name)
+            .join(","),
         };
       }
-    case "seq":
-      return admitInput(node.parts[0] ?? noop, raw);
-    case "par": {
-      const values: unknown[] = [];
-      for (const part of node.parts) {
-        const r = admitInput(part, raw);
-        if (!r.ok) return r;
-        values.push(r.value);
-      }
-      return { ok: true, value: entry(raw, values) };
+      seen.set(meta.child, meta.site);
     }
-    case "cron":
-    case "on":
-      return admitInput(node.body, raw);
-    case "noop":
-      return {
-        ok: false,
-        code: "no_parse",
-        message: "noop accepts no outside input",
-      };
   }
+  return undefined;
 }

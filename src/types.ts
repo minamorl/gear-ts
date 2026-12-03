@@ -1,224 +1,212 @@
-declare const types: unique symbol;
+// Plain data shared by every part of gear. No classes: values and functions only.
+import type { BerylxNode, EffectRef } from "@minamorl/berylx";
 
-/** JSON data: the only values that cross a journal, a socket, or a machine. */
-export type Json =
-  | null
-  | boolean
-  | number
-  | string
-  | readonly Json[]
-  | { readonly [key: string]: Json };
-
-/** The error envelope shared by every refusal and failure. */
-export type ErrorEnvelope = {
+/** The house error envelope. Every refusal and failure is reported in this shape. */
+export interface Envelope {
   readonly code: string;
   readonly message: string;
-  readonly details: { readonly [key: string]: unknown };
+  readonly details: Readonly<Record<string, unknown>>;
   readonly trace_id: string;
-};
-
-/** The single state a run ends in. */
-export type Result<O> =
-  | { readonly state: "done"; readonly value: O }
-  | { readonly state: "denied"; readonly reason: ErrorEnvelope }
-  | { readonly state: "failed"; readonly error: ErrorEnvelope }
-  | { readonly state: "suspended" };
-
-/** Who handed a gear over: the submitting machine and the submitter. */
-export type Origin = { readonly machine: string; readonly user: string };
-
-/** Content-addressed pointer to a program module. */
-export type ModuleRef = { readonly path: string; readonly hash: string };
-
-/** What an effect handler may read about the call it serves. */
-export type EffectContext = {
-  readonly run: string;
-  readonly call: string;
-  readonly seed: string;
-  readonly sites: Sites | undefined;
-};
-
-/** An effect is a value: a journal name plus the handler that touches the world. */
-export type Effect<I, O> = {
-  readonly effect: string;
-  readonly handle: (input: I, context: EffectContext) => O | PromiseLike<O>;
-};
-
-export type AnyEffect = Effect<never, unknown>;
-
-/** Perform an effect. The result type is inferred from the effect value. */
-export type Io = <I, O>(
-  effect: Effect<I, O>,
-  ...input: [I] extends [void] ? [input?: I] : [input: I]
-) => Promise<O>;
-
-/** What a step returns: the final value, or the next state. */
-export type Step<S, O> = { readonly done: O } | { readonly next: S };
-
-/** The event a machine receives on each step. */
-export type Tick = { readonly tick: number };
-
-export type CronOverlap = "skip" | "queue_once" | "parallel";
-export type CronMissed = "run_once_on_wake" | "discard";
-
-export type CronSpec = {
-  readonly at: string;
-  readonly tz?: string;
-  readonly overlap?: CronOverlap;
-  readonly missed?: CronMissed;
-};
-
-export type CronSchedule = {
-  readonly at: string;
-  readonly tz: string;
-  readonly overlap: CronOverlap;
-  readonly missed: CronMissed;
-};
-
-export type MachineNode = {
-  readonly gear: "machine";
-  readonly parse: ((raw: unknown) => unknown) | undefined;
-  readonly init: (input: never) => unknown;
-  readonly step: (state: never, event: Tick, io: Io) => unknown;
-};
-export type SeqNode = { readonly gear: "seq"; readonly parts: readonly Node[] };
-export type ParNode = { readonly gear: "par"; readonly parts: readonly Node[] };
-export type CronNode = {
-  readonly gear: "cron";
-  readonly schedule: CronSchedule;
-  readonly body: Node;
-};
-export type OnNode = {
-  readonly gear: "on";
-  readonly site: string;
-  readonly body: Node;
-};
-export type NoopNode = { readonly gear: "noop" };
-
-/** The composition tree. Every node is a gear. */
-export type Node =
-  | MachineNode
-  | SeqNode
-  | ParNode
-  | CronNode
-  | OnNode
-  | NoopNode;
-
-type Phantom<I, O> = {
-  readonly [types]?: {
-    readonly input: (input: I) => void;
-    readonly output: O;
-  };
-};
-
-/** A gear taking I and producing O. The type parameters exist only at compile time. */
-export type Gear<I, O> = Node & Phantom<I, O>;
-
-export type AnyGear = Gear<never, unknown>;
-
-export type InputOf<G> = G extends {
-  readonly [types]?: { readonly input: (input: infer I) => void };
 }
-  ? I
-  : never;
 
-export type OutputOf<G> = G extends {
-  readonly [types]?: { readonly output: infer O };
+/**
+ * A gear: a berylx node in a container. `I` is the input type (the lay type S of
+ * the node, or what `parse` returns); `O` is the output type R of the node.
+ */
+export interface Gear<I, O> {
+  readonly kind: "gear";
+  readonly node: BerylxNode<any>;
+  /** Reads values that come from outside (service, CLI, other machines). */
+  readonly parse?: (raw: unknown) => I;
+  /** Type-only marker; never set at runtime. */
+  readonly __types?: (input: I) => O;
 }
-  ? O
-  : never;
 
-/** Plain-data outline of a composition tree, without code. */
-export type Shape =
-  | { readonly gear: "machine" | "noop" }
-  | { readonly gear: "seq" | "par"; readonly parts: readonly Shape[] }
+export type GearInput<G> = G extends Gear<infer I, any> ? I : never;
+export type GearOutput<G> = G extends Gear<any, infer O> ? O : never;
+
+/** The one value a run ends in. */
+export type RunResult<O> =
+  | { readonly state: "done"; readonly run: string; readonly value: O }
   | {
-      readonly gear: "cron";
-      readonly schedule: CronSchedule;
-      readonly body: Shape;
+      readonly state: "denied";
+      readonly run: string;
+      readonly reason: Envelope;
     }
-  | { readonly gear: "on"; readonly site: string; readonly body: Shape };
-
-/** Authority as plain data. It only narrows as it travels. */
-export type AuthorityData = {
-  readonly allow: readonly string[];
-  readonly depth: number;
-  readonly budget: number | null;
-};
-
-/** The value handed to a service: a module pointer, an input and a tree. No closures. */
-export type Submission = {
-  readonly module: ModuleRef;
-  readonly export: string;
-  readonly at: readonly number[];
-  readonly shape: Shape;
-  readonly input?: Json;
-  readonly origin: Origin;
-  readonly authority: AuthorityData;
-};
-
-export type RemoteReply = {
-  readonly result: Result<unknown>;
-  readonly run: string;
-  readonly receipt: string | null;
-};
-
-/** Machine list and transport, supplied from outside the library. */
-export type Sites = {
-  readonly self: string | undefined;
-  readonly resolve: (site: string) => readonly string[];
-  readonly send: (
-    machine: string,
-    submission: Submission,
-  ) => Promise<RemoteReply>;
-};
-
-/** What admission sees for one effect call. */
-export type AdmissionRequest = {
-  readonly effect: string;
-  readonly input: unknown;
-  readonly origin: Origin;
-  readonly run: string;
-  readonly call: string;
-};
-
-export type Decision =
-  | { readonly admit: true }
+  | { readonly state: "failed"; readonly run: string; readonly error: Envelope }
   | {
-      readonly admit: false;
-      readonly reason: string;
-      readonly details?: { readonly [key: string]: unknown };
+      readonly state: "suspended";
+      readonly run: string;
+      readonly reason: Envelope;
     };
 
-/** Admission policy: a plain object with a judge. */
-export type Policy = {
-  readonly judge: (
-    request: AdmissionRequest,
-  ) => Decision | PromiseLike<Decision>;
-};
+export type RunState =
+  | "submitted"
+  | "admitted"
+  | "denied"
+  | "running"
+  | "suspended"
+  | "done"
+  | "failed";
 
-/** Append-only line store. */
-export type Journal = {
-  readonly read: () => Promise<readonly string[]>;
-  readonly append: (lines: readonly string[]) => Promise<void>;
-};
+/** Who handed a gear over: the submitting machine and the submitter. */
+export interface Origin {
+  readonly machine: string;
+  readonly submitter: string;
+}
 
-/** Where the gear passed to run() sits inside its module. at = null: the gear wraps the export. */
-export type Program = {
+/** Authority as plain declaration data. It is a ceiling: it only narrows. */
+export interface AuthorityData {
+  readonly allow: readonly string[];
+  /** How many more times a run may descend to another site. */
+  readonly depth: number;
+  /** How many effects a run may start; null is unlimited. */
+  readonly budget: number | null;
+}
+
+export interface ModuleRef {
+  readonly path: string;
+  readonly hash: string;
+}
+
+/** Where in the module's composition tree to start, and an optional site. */
+export interface TreeRef {
+  readonly at: readonly number[];
+  readonly on?: string;
+}
+
+/** What is handed to a service or another machine. Plain data; no closures. */
+export interface Submission {
+  readonly v: 1;
   readonly module: ModuleRef;
-  readonly export: string;
-  readonly at: readonly number[] | null;
-};
+  readonly input: unknown;
+  readonly tree: TreeRef;
+  readonly origin: Origin;
+  readonly authority: AuthorityData;
+  readonly trace_id: string;
+}
 
-export type RunOptions = {
-  readonly allow: readonly AnyEffect[];
-  readonly policy?: Policy;
-  readonly journal?: Journal;
-  readonly seed?: string;
-  readonly origin?: Origin;
-  readonly maxTicks?: number;
-  readonly budget?: number;
-  readonly depth?: number;
-  readonly program?: Program;
-  readonly sites?: Sites;
-};
+/** What a site answers for a submission: the result and the remote run's receipt. */
+export interface Outcome {
+  readonly result: RunResult<unknown>;
+  readonly run: string;
+  readonly receipt: string | null;
+}
+
+/** A question put to the admission policy. */
+export type Question =
+  | {
+      readonly kind: "run";
+      readonly run: string;
+      readonly origin: Origin;
+      readonly module: ModuleRef | null;
+      readonly input: unknown;
+    }
+  | {
+      readonly kind: "effect";
+      readonly run: string;
+      readonly origin: Origin;
+      readonly tag: string;
+      readonly payload: unknown;
+      readonly call: number;
+      readonly tick: number;
+    };
+
+export type Verdict =
+  | { readonly admit: true }
+  | { readonly admit: false; readonly code?: string; readonly message: string };
+
+/** The admission policy: a plain object with a synchronous judge. */
+export interface Policy {
+  readonly judge: (question: Question) => Verdict;
+}
+
+/** Marker a port returns to suspend the run at this effect. */
+export interface Suspend {
+  readonly suspend: string;
+}
+
+export interface PortContext {
+  readonly run: string;
+  readonly call: number;
+  readonly seed: number;
+  readonly trace_id: string;
+  readonly sites: Readonly<Record<string, Transport>>;
+  readonly signal?: AbortSignal;
+  /** A value in [0, 1) fixed by the run's seed and this call. */
+  readonly random: () => number;
+  readonly suspend: (reason: string) => Suspend;
+}
+
+/** A port: the handler of one effect. The registry of ports is an explicit list. */
+export interface Port {
+  readonly effect: EffectRef<any, any>;
+  readonly handle: (payload: unknown, ctx: PortContext) => unknown;
+}
+
+/** Carries a submission to a named site. Supplied from outside the library. */
+export type Transport = (submission: Submission) => Promise<Outcome>;
+
+/** A cron node reached in a service: the service arms a schedule. */
+export interface CronArm {
+  readonly spec: CronSpec;
+  /** Path of the cron node's child in the module's composition tree. */
+  readonly at: readonly number[];
+  readonly input: unknown;
+}
+
+export type Overlap = "skip" | "queue_once" | "parallel";
+export type Missed = "run_once_on_wake" | "discard";
+
+export interface CronSpec {
+  /** Five fields: minute hour day-of-month month day-of-week. */
+  readonly at: string;
+  /** IANA time zone; UTC when omitted. */
+  readonly tz?: string;
+  readonly overlap?: Overlap;
+  readonly missed?: Missed;
+}
+
+/** One line of a run journal. */
+export type Entry =
+  | {
+      readonly v: 1;
+      readonly kind: "state";
+      readonly run: string;
+      readonly tick: number;
+      readonly ts: string;
+      readonly state: RunState;
+      readonly data?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly v: 1;
+      readonly kind: "request";
+      readonly run: string;
+      readonly tick: number;
+      readonly ts: string;
+      readonly call: number;
+      readonly tag: string;
+      readonly payload: unknown;
+    }
+  | {
+      readonly v: 1;
+      readonly kind: "receipt";
+      readonly run: string;
+      readonly tick: number;
+      readonly ts: string;
+      readonly id: string;
+      readonly prev: string | null;
+      readonly call: number;
+      readonly tag: string;
+      readonly payload: unknown;
+      readonly outcome: "ok" | "error" | "denied" | "suspended";
+      readonly raw?: unknown;
+      readonly error?: Envelope;
+      readonly grounds: Readonly<Record<string, unknown>>;
+    };
+
+/** Where a run's journal goes, and what was written before (for resume). */
+export interface JournalSink {
+  readonly entries?: readonly Entry[];
+  readonly append?: (entry: Entry) => void;
+}

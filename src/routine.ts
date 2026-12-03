@@ -1,48 +1,36 @@
-import { machine } from "./gear.ts";
-import { readJournal } from "./journal.ts";
-import type { AnyEffect, ErrorEnvelope, Gear, Io, Json } from "./types.ts";
-import { envelope } from "./util.ts";
+// A routine: a berylx task made from a run's journal. It performs the recorded
+// effect requests again, in order, through the same gate as any program.
+import { AsyncTask, type EffectRef, type Focus } from "@minamorl/berylx";
+import { coded } from "./clock.ts";
+import { gear } from "./gear.ts";
+import type { Entry, Gear } from "./types.ts";
 
 /**
- * Turn a recorded run back into a routine: a gear that issues the same effect calls,
- * in the order they completed, through the same admission gate as any program.
- * Effect names are resolved against the given effect values; denied calls are left out.
+ * Turn the completed effects of one run into a gear. `effects` maps the recorded
+ * tags back to effect values. The routine's state passes through unchanged.
  */
-export function routine(
-  lines: readonly string[],
-  effects: readonly AnyEffect[],
-): Gear<void, Json[]> | ErrorEnvelope {
-  const read = readJournal(lines);
-  if (!read.ok)
-    return envelope(read.code, "the journal cannot be read", "", {
-      line: read.line,
-    });
-  const byName = new Map(effects.map((e) => [e.effect, e] as const));
-  const calls: { effect: AnyEffect; input: Json }[] = [];
-  for (const r of read.records) {
-    if (r.t !== "receipt" || r.outcome.kind === "denied") continue;
-    const e = byName.get(r.effect);
-    if (e === undefined)
-      return envelope(
-        "unknown_effect",
-        `no effect value named ${r.effect}`,
-        "",
-        {
-          effect: r.effect,
-        },
-      );
-    calls.push({ effect: e, input: r.input });
-  }
-  return machine({
-    init: (_input: void) => ({ i: 0, out: [] as Json[] }),
-    step: async (s, _event, io: Io) => {
-      const call = calls[s.i];
-      if (call === undefined) return { done: s.out };
-      const value = (await io(
-        call.effect as never,
-        call.input as never,
-      )) as Json;
-      return { next: { i: s.i + 1, out: [...s.out, value] } };
-    },
+export function routine<S = unknown>(
+  entries: readonly Entry[],
+  effects: readonly EffectRef<any, any>[],
+  name = "routine",
+): Gear<S, S> {
+  const byTag = new Map(effects.map((e) => [e.tag, e]));
+  const steps = entries
+    .filter((e) => e.kind === "receipt" && e.outcome === "ok")
+    .map((e) => e as Extract<Entry, { kind: "receipt" }>)
+    .sort((a, b) => a.call - b.call)
+    .map((e) => ({ tag: e.tag, payload: e.payload }));
+  const task = AsyncTask.of<S, S>(name, async (focus: Focus<S, []>, io) => {
+    for (const step of steps) {
+      const effect = byTag.get(step.tag);
+      if (!effect)
+        throw coded(
+          "routine_unknown_effect",
+          `no effect value for ${step.tag}`,
+        );
+      await io.perform(effect, step.payload);
+    }
+    return focus;
   });
+  return gear(task) as unknown as Gear<S, S>;
 }
