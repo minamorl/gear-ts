@@ -20,16 +20,18 @@ npm install @minamorl/gear @minamorl/berylx
 ## Write a gear
 
 ```ts
-import { berylx } from "@minamorl/berylx";
+import { berylx, type Focus } from "@minamorl/berylx";
 import { cron, gear, on, run } from "@minamorl/gear";
 import { shell } from "@minamorl/gear/effects";
 import { z } from "zod";
 
 // The content is a berylx task. Its input type is the lay type S; its output
 // type is inferred from what the task returns.
-type Repo = { repo: string; dirty?: boolean; line?: string };
+type Repo = { repo: string };
 const b = berylx<Repo>();
 
+// put on a key Repo does not have widens the state: status reads Repo and
+// yields Repo & { dirty: boolean }.
 const status = b.asyncTask("status", async (focus, io) => {
   const { stdout } = await io.perform(shell, {
     argv: ["git", "-C", focus.at("repo").get(), "status", "--short"],
@@ -37,7 +39,8 @@ const status = b.asyncTask("status", async (focus, io) => {
   return focus.put("dirty", stdout !== "");
 });
 
-const report = b.task("report", (focus) =>
+// report reads what status yields.
+const report = berylx<Repo & { dirty: boolean }>().task("report", (focus) =>
   focus.put("line", focus.at("dirty").get() ? "dirty" : "clean"),
 );
 
@@ -69,8 +72,12 @@ const r = await run(statusGear, { repo: "/srv/x" }, { allow: [shell] });
 outside input the gear refuses). An effect refused while the run is going fails
 the run; its receipt records the denial.
 
-All nodes in one berylx composition share one state type, so a field that a
-later step fills in is declared in the state type (here, optional).
+A field enters the state type at the step that fills it: `put` on a new key
+widens the state, and `then` makes the previous node's output type the next
+node's input type. `status.then(report)` reads `Repo` and yields
+`Repo & { dirty: boolean; line: string }`, and the gear around it carries both
+types. A node written for another state does not compose; give it the previous
+node's output type, as `report` does.
 
 ## The CLI
 

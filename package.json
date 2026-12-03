@@ -37,7 +37,7 @@
     "prepublishOnly": "npm run format:check && npm run check"
   },
   "dependencies": {
-    "@minamorl/berylx": "github:minamorl/berylx-ts#74b91d19808158a10bf7a7eabb008ddf98fc1d9d"
+    "@minamorl/berylx": "github:minamorl/berylx-ts#199930382ea56f266718e11b96daf760f0d83ee8"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
