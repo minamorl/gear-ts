@@ -28,7 +28,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "npm run typecheck && npm test && npm run build",
-    "format:check": "prettier --check package.json package-lock.json tsconfig.json release-please-config.json .release-please-manifest.json README.md deploy/README.md \".github/workflows/*.yml\" .github/RELEASING.md",
+    "format:check": "prettier --check package.json package-lock.json tsconfig.json release-please-config.json .release-please-manifest.json README.md \".github/workflows/*.yml\" .github/RELEASING.md",
     "prepare": "npm run build",
     "prepublishOnly": "npm run format:check && npm run check"
   },
