@@ -1,256 +1,213 @@
-# Gear
+# @minamorl/gear
 
-[![CI](https://github.com/minamorl/gear-ts/actions/workflows/ci.yml/badge.svg)](https://github.com/minamorl/gear-ts/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/@minamorl/gear)](https://www.npmjs.com/package/@minamorl/gear)
+A gear is a state machine. One-step functions, long-running loops, schedules,
+and "run this part on that machine" are all the same kind of value, and they
+compose into a single tree that is itself a gear.
 
-Gear runs TypeScript workflows with explicit permissions, resumable effects, and an
-append-only execution journal. It builds on
-[Berylx](https://github.com/minamorl/berylx-ts) and validates program and port
-boundaries with [Zod](https://zod.dev/).
-
-Use it when you need to pause a workflow, resume it with recorded external results,
-or inspect why an operation was allowed or denied. Gear is an embedded runtime:
-your application decides when to accept work and when to advance it.
+Every effect goes through admission before it runs and leaves a receipt in an
+append-only journal. The journal is the state: a run that stops can be picked
+up again by replaying it, and a recorded run can be turned back into a routine.
 
 ## Install
 
 ```sh
-npm install @minamorl/gear @minamorl/berylx zod
+npm install @minamorl/gear
 ```
 
-Requires Node.js 20 or later. The package provides ECMAScript modules and TypeScript
-declarations. CI uses Node.js 22.
+Requires Node.js 20 or later. Program files written in TypeScript are loaded
+directly by the CLI, which needs a Node.js version that strips types (22.18+
+or 23.6+); such files must use erasable syntax only.
 
-## A complete example
-
-Save this as `greet.mjs` and run `node greet.mjs` after installing the packages above.
-
-```js
-import { Task } from "@minamorl/berylx";
-import { z } from "zod";
-import {
-  Kit,
-  Machine,
-  PortAdapter,
-  PortRegistry,
-  ProgramRegistry,
-  PROGRAM_SUBMIT_TAG,
-  projectView,
-} from "@minamorl/gear";
-
-const GREET_TAG = "greet_upcase";
-const ports = new PortRegistry();
-ports.register(
-  new PortAdapter("greet").operation(
-    GREET_TAG,
-    z.object({ name: z.string() }),
-    z.object({ shout: z.string() }),
-    ({ name }) => ({ shout: `HELLO, ${name.toUpperCase()}` }),
-  ),
-);
-
-const programs = new ProgramRegistry().register({
-  name: "greet",
-  task: Task.of("greet", (lay, io) => {
-    const result = io.perform(GREET_TAG, { name: lay.at("name").fetch() });
-    return lay.put("shout", result.shout);
-  }),
-  input: z.object({ name: z.string() }).describe("GreetInput"),
-  output: z.object({ shout: z.string() }).describe("GreetOutput"),
-});
-
-const kit = Kit.of({
-  ports: [GREET_TAG, PROGRAM_SUBMIT_TAG],
-  programs: ["greet"],
-  depth: 1,
-});
-
-const machine = new Machine({ programs, ports });
-machine.submit({ name: "greet", focus: { name: "Ada" }, kit });
-const [done] = await machine.drain();
-
-console.log(JSON.stringify(done.produced));
-console.log(done.outcome.receipts.length);
-console.log(projectView(done.outcome.journal).toJSON().last_tick);
-```
-
-Output:
-
-```text
-{"name":"Ada","shout":"HELLO, ADA"}
-2
-2
-```
-
-The two receipts cover the program submission and its greeting effect. Program
-schemas need `.describe()` labels so recorded boundaries have stable names. Use
-`PortAdapter.asyncOperation()` and Berylx `AsyncTask` for asynchronous operations.
-
-## Execution and permissions
-
-`submit()` records a submission without running it. `step()` executes one queued
-item; `drain()` executes queued items until the queue is empty or its `limit` is
-reached. An empty queue makes `step()` return `undefined`.
-
-A `Kit` declares which port tags and program names a submission may use, together
-with its remaining program-call depth. A top-level program submission needs
-`PROGRAM_SUBMIT_TAG`, the program name, and a positive depth. `kit.narrow()` and
-`kit.descend()` can reduce this authority. An optional admission `policy` can
-restrict it further.
-
-Programs and adapters are trusted application code. Kit controls operations sent
-through Gear; it does not sandbox arbitrary JavaScript. The default port registry
-includes shell, HTTP, and wall-clock adapters. Pass an explicit `PortRegistry`, as
-in the example, to select the operations available to your application.
-
-Continue the example with an empty kit to inspect a denial:
-
-```js
-machine.submit({ name: "greet", focus: { name: "Ada" }, kit: Kit.nothing() });
-const [denied] = await machine.drain();
-console.log(denied.denied); // true
-console.log(denied.produced); // null
-console.log(projectView(denied.outcome.journal).toJSON().denials.length); // 1
-```
-
-## Pause and resume
-
-An effect budget stops execution before an operation would exceed `maxEffects`.
-Resume the same ticket to continue from its journal:
-
-```js
-const resumable = new Machine({ programs, ports });
-const submission = resumable.submit({
-  name: "greet",
-  focus: { name: "Ada" },
-  kit,
-});
-const paused = await resumable.step({ maxEffects: 1 });
-console.log(paused.suspended); // true
-
-const resumed = await resumable.resume(submission.ticket);
-console.log(resumed.suspended); // false
-console.log(JSON.stringify(resumed.produced)); // {"name":"Ada","shout":"HELLO, ADA"}
-```
-
-Recorded external results are read back during replay. A different port or request,
-or a result that no longer fits its schema, fails replay instead of silently using
-incompatible history. Keep the program definitions and schemas compatible with
-the journals you intend to resume.
-
-## Journal, receipts, and persistence
-
-| Component | Responsibility                                                                 |
-| --------- | ------------------------------------------------------------------------------ |
-| Clock     | Discrete ticks and deterministic random values derived from the run seed.      |
-| Admission | Check permissions before an effect executes and record denials.                |
-| Executor  | Run Berylx programs, suspend at an effect budget, and replay recorded results. |
-| Journal   | Append-only records of execution and external results.                         |
-| Receipt   | Record an effect's outcome, admission grounds, and predecessor link.           |
-
-`projectView(journal)` derives a view from the journal. `Routine.fromJournal()` can
-reconstruct a reusable sequence of recorded effects. The root package also exports
-the lower-level `Executor`, `Journal`, `Admission`, `Routine`, and `View` APIs.
-
-Memory is the default storage. To persist a Machine, pass `stateDir`:
-
-```js
-const persistent = new Machine({ programs, ports, stateDir: "./gear-state" });
-```
-
-A new Machine using the same directory restores its intake, ledger, and per-ticket
-journals. Keep this directory outside disposable builds and use one writer per
-directory. Persistence does not make an external operation and a journal write a
-single transaction; adapters still need an appropriate recovery or idempotency
-strategy for a crash between those operations.
-
-## FIFO host
-
-The package includes the Unix-oriented `gear-host` executable. It requires
-`GEAR_STATE_DIR`, creates an `intake` FIFO there using `mkfifo`, and writes host
-events to stdout and `host.log`. Submissions are newline-delimited JSON objects
-with `name`, `focus`, `kit`, and an optional integer `seed`.
-
-The supplied host starts with an empty program registry. It cannot execute useful
-application work until you register application programs in `src/bin/host.ts` and
-build your deployment. It is a starting point for an application host, not a
-remotely configurable workflow service. It does not expose an HTTP server.
-
-The host's wall-clock log timestamps are separate from the execution clock.
-
-## Development
-
-```sh
-git clone https://github.com/minamorl/gear-ts.git
-cd gear-ts
-npm ci
-npm run format:check
-npm run check
-```
-
-`check` runs type-checking, tests, and a build. `prepare` builds the package after a
-development install and before packing. CI repeats the checks on pull requests
-and pushes to `main`.
-
-Releases use Release Please and publish to npm from GitHub Actions with provenance.
-See [the release guide](https://github.com/minamorl/gear-ts/blob/main/.github/RELEASING.md).
-
-## License
-
-[MIT](LICENSE).
-
-# Observing HTTP outcomes
-
-Use `http_observe` when a caller must distinguish a received response from an
-unobserved response. It uses the same payload and adapter as `http_request`;
-the latter keeps its existing result and rejection behavior. An `unknown`
-result includes failures before a response is observed, including an invalid URL:
-it does not claim that a request was sent or that the remote operation
-was not applied. No retry is performed. A `body_unreadable` result retains the
-observed status and headers, but does not claim the remote operation succeeded.
-Payloads that fail the schema, such as an unsupported method, raise
-`InvalidPayload` before the request is run.
+## The shape
 
 ```ts
-import { Darkcore } from "@minamorl/berylx";
-import { HttpAdapter, HTTP_OBSERVE_TAG, Port } from "@minamorl/gear";
+import { gear, machine, run, seq, par, cron, on } from "@minamorl/gear";
+import { shell } from "@minamorl/gear/effects";
+import { z } from "zod";
+```
 
-const effect = HttpAdapter.effect(HTTP_OBSERVE_TAG, {
-  method: "POST",
-  url: "https://example.com/orders",
-  body: '{"id":"123"}',
+A one-step gear. The input type comes from `parse`, the output type from the
+return value. Nothing is written twice.
+
+```ts
+export const greet = gear({
+  parse: z.object({ name: z.string() }).parse,
+  run: ({ name }) => ({ shout: name.toUpperCase() }),
 });
-const observation = Port.HttpObservation.parse(
-  await Darkcore.runAsync(effect, HttpAdapter.realHandlers()),
+```
+
+Effects are values. `io(effect, input)` returns the type the effect declares;
+there are no string tags.
+
+```ts
+export const status = gear({
+  run: async ({ repo }: { repo: string }, io) => {
+    const { stdout } = await io(shell, {
+      argv: ["git", "-C", repo, "status", "--short"],
+    });
+    return { dirty: stdout !== "" };
+  },
+});
+```
+
+A state machine is the smallest unit; `gear({ run })` is the machine with a
+single step. `step` returns `{ done }` or `{ next }`.
+
+```ts
+export const counter = machine({
+  init: ({ limit }: { limit: number }) => ({ n: 0, limit }),
+  step: (s, _event: { tick: number }) =>
+    s.n + 1 >= s.limit ? { done: s.n + 1 } : { next: { ...s, n: s.n + 1 } },
+});
+```
+
+Composition is a gear too.
+
+```ts
+export const report = gear({
+  run: ({ dirty }: { dirty: boolean }) => (dirty ? "dirty" : "clean"),
+});
+
+export const nightly = cron(
+  { at: "0 3 * * *", tz: "Asia/Tokyo", overlap: "skip" },
+  on("vultr", seq(status, report)),
 );
-switch (observation.kind) {
-  case "unknown":
-    // Reconcile order 123 with the remote system before deciding what to do.
-    break;
-  case "body_unreadable":
-    console.log(observation.status, observation.headers);
-    break;
-  case "response":
-    console.log(observation.response);
-    break;
-  default: {
-    const exhaustive: never = observation;
-    throw new Error(`Unexpected observation: ${exhaustive}`);
-  }
+```
+
+Run once. Allowed effects are passed by value. The result is one state.
+
+```ts
+const r = await run(greet, { name: "Ada" }, { allow: [] });
+// r: { state: 'done', value } | { state: 'denied', reason }
+//  | { state: 'failed', error } | { state: 'suspended' }
+```
+
+## Composition
+
+| combinator                                          | meaning                                                                   |
+| --------------------------------------------------- | ------------------------------------------------------------------------- |
+| `seq(a, b, ...)`                                    | run in order; each output is the next input                               |
+| `par(a, b, ...)`                                    | run side by side on the same input; every branch is awaited; tuple output |
+| `cron(spec, g)`                                     | fire `g` on a schedule (inside a service); running it directly fires once |
+| `on(site, g)`                                       | run `g` on the named machine; the innermost `on` wins                     |
+| `noop`                                              | does nothing; the unit of `seq`                                           |
+| `machine({ init, step })` / `gear({ parse?, run })` | the leaves                                                                |
+
+Nested `seq` flattens into one `seq`, so `seq(seq(a, b), c)` and
+`seq(a, seq(b, c))` are the same tree, and `seq(noop, a)` is `a`. Composing
+gears never produces a gear of gears.
+
+`cron` options: `overlap` is `skip` (default), `queue_once` or `parallel`;
+`missed` is `discard` (default) or `run_once_on_wake`; `tz` defaults to UTC.
+The expression has five fields: minute, hour, day of month, month, day of week.
+
+## Effects and authority
+
+`@minamorl/gear/effects` provides `shell`, `now`, `random` and `remote`. Define
+your own with `effect(name, handler)`; the name labels journal records, the
+value is what you allow and call.
+
+```ts
+import { effect, run } from "@minamorl/gear";
+
+const fetchUser = effect("app.user", async ({ id }: { id: number }) => {
+  const res = await fetch(`https://example.com/users/${id}`);
+  const body: unknown = await res.json();
+  // values coming back from the world are checked here, inside the handler
+  if (typeof body !== "object" || body === null) throw new Error("bad body");
+  return body as { name: string };
+});
+```
+
+Before an effect runs:
+
+1. it must be in `allow` (the ceiling, by value);
+2. the optional `budget` must not be used up (counted when the effect starts);
+3. the optional `policy.judge(request)` decides; `request.origin` says which
+   machine and user handed the gear over.
+
+A refusal ends the run as `{ state: 'denied' }`. A failing effect is recorded
+and rejects inside the gear, which may handle it. Randomness is seeded per run
+(`random`), and the clock is read through an effect (`now`), so both are in the
+journal.
+
+## Journal and replay
+
+Pass `journal: fileJournal(path)` (line-delimited JSON) or `memoryJournal()`.
+Running again with the same journal replays it: recorded effects are not
+performed again, and a call that differs from the record fails the run with
+`replay_mismatch`. With `maxTicks`, a run stops as `suspended` after that many
+new steps and continues from the journal next time. A journal written by a
+different module (by content hash) is refused, and journals not written in the
+`gear/1` form are not read back.
+
+`view(records)` folds a journal into a read-only summary. `routine(lines,
+effects)` turns a recorded run into a gear that issues the same calls through
+the same admission.
+
+## Programs are modules
+
+A program is a module file; its identity is the SHA-256 of the file. There is
+no registry: the CLI and the service import the file by path. A module may
+export several gears; pick one with `file.ts#name`.
+
+Outside input (CLI argument, service submission, another machine) is checked by
+the entry gear's `parse`. A gear without `parse` refuses outside input and is
+not run. Values passed between gears inside one process are not re-checked.
+
+## CLI
+
+```sh
+gear run programs/greet.ts '{"name":"Ada"}'
+gear run --on vultr programs/status.ts '{"repo":"/srv/x"}'
+gear serve
+gear submit programs/nightly.ts
+```
+
+- `gear run` hands the gear to the local service when one listens, and runs it
+  in place otherwise (`--inline` forces in place; `--journal FILE` keeps the
+  journal; `--max-ticks N` suspends).
+- `gear serve` is the resident service for this machine. It records every
+  intake in `machine.jsonl`, runs one journal per pickup under `runs/`, resumes
+  unfinished runs when restarted, and keeps cron schedules. `gear serve --stdio`
+  speaks the same line protocol on standard streams, for use as a transport
+  endpoint.
+- `gear submit` hands a gear to the service and returns its ticket. With no
+  service on the machine it runs the gear in place, like `gear run`.
+- `--allow a,b` sets the effect ceiling by name (default: every effect the
+  program can name). `--state DIR` (or `GEAR_STATE`) picks the service
+  directory.
+- Exit codes: 0 done, 1 failed, 2 denied, 3 suspended.
+
+Since the status gear above has no `parse`, `gear run --on vultr` refuses its
+JSON argument; give a gear a `parse` to accept outside input.
+
+### Machines
+
+The machine list and the transport live outside the library. Point
+`--sites FILE` (or `GEAR_SITES`) at a file like this:
+
+```json
+{
+  "self": "tau",
+  "machines": [
+    {
+      "name": "vultr",
+      "command": ["ssh", "vultr", "gear", "serve", "--stdio"]
+    }
+  ]
 }
 ```
 
-RFC 9110 §9.2.2 cautions against retrying non-idempotent requests without
-additional knowledge. Effect's retry schedules choose when to run an effect
-again; this operation instead reports what was observed and leaves that choice
-to the caller. The built-in observation transport uses Node HTTP(S), sends
-`Accept-Encoding: identity` unless the caller specifies that header, does not
-follow redirects, and reports non-identity content encodings and transfer
-encodings other than chunked as unreadable. An
-injected custom fetch controls its own retry and redirect behavior; callers must
-ensure it does not retry if they require single-attempt semantics. Temporal asynchronous Activity completion uses an external
-completion signal and identifier; this observation does not supply that protocol
-or resolve an unknown outcome. See [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2),
-the [Fetch Standard](https://fetch.spec.whatwg.org/#fetch-method),
-[Effect scheduling](https://effect.website/docs/v3/scheduling/introduction), and
-[Temporal asynchronous completion](https://docs.temporal.io/develop/typescript/activities/asynchronous-activity).
+`on("vultr", g)` then sends the module pointer (path and content hash), the
+input, the tree address and its shape. No code and no closures travel; the
+other machine imports the same file and refuses it if the content differs. The
+remote subtree runs there as its own run with its own journal; the local run
+records it as one effect holding the result and the remote receipt, and replays
+that record. A site that names no machine or more than one is refused.
+
+See [docs/design.md](docs/design.md) for the record formats and the protocol.
+
+## License
+
+MIT
