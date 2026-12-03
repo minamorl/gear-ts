@@ -1,112 +1,112 @@
-import { execFile } from "node:child_process";
-import type { Effect, RemoteReply, Submission } from "./types.ts";
-import { envelope, isRecord, sha256 } from "./util.ts";
+// The effects gear provides, as berylx typed effect values. Gear holds their
+// handlers (ports) behind admission. Under gear every effect is performed
+// asynchronously, so each decoder awaits the handler's answer and checks it.
+import { defineEffect, type EffectRef } from "@minamorl/berylx";
+import type { Outcome, RunResult, Submission } from "./types.ts";
 
-/** Define an effect: a name for the journal and the handler that touches the world. */
-export function effect<I, O>(
-  name: string,
-  handle: Effect<I, O>["handle"],
-): Effect<I, O> {
-  if (typeof name !== "string" || name === "")
-    throw new TypeError("an effect needs a non-empty name");
-  return Object.freeze({ effect: name, handle });
-}
-
-export type ShellInput = {
+export interface ShellPayload {
   readonly argv: readonly string[];
   readonly cwd?: string;
   readonly stdin?: string;
-};
-export type ShellOutput = {
+}
+
+export interface ShellResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly code: number;
-};
+}
 
-/** Run a program without a shell. A non-zero exit is a value; failing to start is an error. */
-export const shell: Effect<ShellInput, ShellOutput> = effect(
-  "gear.shell",
-  (input, context) =>
-    new Promise<ShellOutput>((resolve, reject) => {
-      const argv: unknown = input.argv;
-      if (
-        !Array.isArray(argv) ||
-        argv.length === 0 ||
-        !argv.every((a) => typeof a === "string")
-      ) {
-        reject(
-          envelope(
-            "bad_input",
-            "argv must be a non-empty string array",
-            context.run,
-          ),
-        );
-        return;
-      }
-      const child = execFile(
-        argv[0] as string,
-        argv.slice(1) as string[],
-        {
-          ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-          maxBuffer: 64 * 1024 * 1024,
-          encoding: "utf8",
-        },
-        (error, stdout, stderr) => {
-          const code = (error as { code?: unknown } | null)?.code;
-          if (error !== null && typeof code !== "number") {
-            reject(
-              envelope("spawn_failed", error.message, context.run, {
-                argv0: argv[0],
-              }),
-            );
-            return;
-          }
-          resolve({
-            stdout: String(stdout),
-            stderr: String(stderr),
-            code: typeof code === "number" ? code : 0,
-          });
-        },
-      );
-      child.stdin?.end(input.stdin ?? "");
-    }),
-);
-
-/** Read the wall clock: UTC milliseconds since the epoch. The reading is journaled. */
-export const now: Effect<void, number> = effect("gear.now", () => Date.now());
-
-/** A number in [0, 1) derived from the run seed and the call. Deterministic per run. */
-export const random: Effect<void, number> = effect(
-  "gear.random",
-  (_input, context) =>
-    parseInt(sha256(`${context.seed}:${context.call}`).slice(0, 12), 16) /
-    2 ** 48,
-);
-
-export type RemoteInput = {
-  readonly machine: string;
+export interface RemotePayload {
+  readonly site: string;
   readonly submission: Submission;
-};
+}
 
-/** Hand a subtree to another machine through the transport supplied from outside. */
-export const remote: Effect<RemoteInput, RemoteReply> = effect(
-  "gear.remote",
-  async (input, context) => {
-    if (context.sites === undefined)
-      throw envelope(
-        "no_transport",
-        "no site transport was supplied",
-        context.run,
-      );
-    const reply: unknown = await context.sites.send(
-      input.machine,
-      input.submission,
-    );
-    if (!isRecord(reply))
-      throw envelope("bad_reply", "the remote reply is malformed", context.run);
-    return reply as RemoteReply;
-  },
+function record(raw: unknown, what: string): Record<string, unknown> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new TypeError(`${what} must answer an object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function decodeShell(raw: unknown): ShellResult {
+  const o = record(raw, "gear.shell");
+  if (
+    typeof o.stdout !== "string" ||
+    typeof o.stderr !== "string" ||
+    typeof o.code !== "number"
+  ) {
+    throw new TypeError("gear.shell must answer { stdout, stderr, code }");
+  }
+  return { stdout: o.stdout, stderr: o.stderr, code: o.code };
+}
+
+function decodeNow(raw: unknown): string {
+  if (typeof raw !== "string" || Number.isNaN(Date.parse(raw))) {
+    throw new TypeError("gear.now must answer an ISO 8601 UTC string");
+  }
+  return raw;
+}
+
+function decodeRandom(raw: unknown): number {
+  if (typeof raw !== "number" || !(raw >= 0 && raw < 1)) {
+    throw new TypeError("gear.random must answer a number in [0, 1)");
+  }
+  return raw;
+}
+
+const STATES = new Set(["done", "denied", "failed", "suspended"]);
+
+/** Checks a site's answer: a run result, the remote run id and its receipt. */
+export function decodeOutcome(raw: unknown): Outcome {
+  const o = record(raw, "gear.remote");
+  const result = record(o.result, "gear.remote result");
+  if (
+    typeof result.state !== "string" ||
+    !STATES.has(result.state) ||
+    typeof result.run !== "string" ||
+    typeof o.run !== "string" ||
+    !(o.receipt === null || typeof o.receipt === "string")
+  ) {
+    throw new TypeError("gear.remote must answer { result, run, receipt }");
+  }
+  return {
+    result: result as unknown as RunResult<unknown>,
+    run: o.run,
+    receipt: o.receipt,
+  };
+}
+
+/** Wraps a synchronous check into a decoder that accepts the handler's promise. */
+export function awaiting<A>(check: (raw: unknown) => A) {
+  return async (raw: unknown): Promise<A> => check(await raw);
+}
+
+/** Run a process from argv (no shell interpolation). */
+export const shell: EffectRef<
+  Promise<ShellResult>,
+  ShellPayload
+> = defineEffect<Promise<ShellResult>, ShellPayload>(
+  "gear.shell",
+  awaiting(decodeShell),
 );
 
-/** Every effect this package defines. */
-export const builtins = [shell, now, random, remote] as const;
+/** The current time as an ISO 8601 UTC string. Recorded, so replay reads it back. */
+export const now: EffectRef<Promise<string>, undefined> = defineEffect<
+  Promise<string>,
+  undefined
+>("gear.now", awaiting(decodeNow));
+
+/** A number in [0, 1) from the run's seed. */
+export const random: EffectRef<Promise<number>, undefined> = defineEffect<
+  Promise<number>,
+  undefined
+>("gear.random", awaiting(decodeRandom));
+
+/** Run a submission on a named site. `on(site, node)` performs this effect. */
+export const remote: EffectRef<Promise<Outcome>, RemotePayload> = defineEffect<
+  Promise<Outcome>,
+  RemotePayload
+>("gear.remote", awaiting(decodeOutcome));
+
+/** All effects gear provides. */
+export const all: readonly EffectRef<any, any>[] = [shell, now, random, remote];

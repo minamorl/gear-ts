@@ -1,13 +1,12 @@
+import { berylx } from "@minamorl/berylx";
 import { z } from "zod";
-import { cron, gear, seq } from "../../src/index.ts";
+import { cron, gear } from "../../src/index.ts";
 
-const check = gear({
-  parse: z.object({ n: z.number() }).parse,
-  run: ({ n }) => n + 1,
-});
-const report = gear({ run: (n: number) => ({ report: n }) });
-
-export const nightly = cron(
-  { at: "0 3 * * *", tz: "Asia/Tokyo", overlap: "skip" },
-  seq(check, report),
+type Count = { n: number };
+const inc = berylx<Count>().task("inc", (focus) =>
+  focus.at("n").update((n) => n + 1),
 );
+
+export default gear(cron({ at: "0 3 * * *", tz: "Asia/Tokyo" }, inc), {
+  parse: z.object({ n: z.number() }).parse,
+});

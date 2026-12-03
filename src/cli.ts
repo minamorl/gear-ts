@@ -1,384 +1,192 @@
 #!/usr/bin/env node
-import { homedir, hostname, userInfo } from "node:os";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { parseArgs } from "node:util";
-import { builtins } from "./effects.ts";
-import { admitInput, on, shape } from "./gear.ts";
-import { fileJournal } from "./journal.ts";
-import { loadProgram, type Loaded } from "./module.ts";
-import { DEFAULT_DEPTH, run } from "./run.ts";
-import { listen, ping, request, service } from "./service.ts";
-import { readSites, sitesFrom } from "./sites.ts";
-import type {
-  AnyEffect,
-  ErrorEnvelope,
-  Node,
-  Origin,
-  Result,
-  Sites,
-  Submission,
-} from "./types.ts";
-import { asJson, envelope, toEnvelope, ulid } from "./util.ts";
-import { VERSION } from "./version.ts";
+// gear run | submit | serve. The CLI is a client of the service on this machine;
+// where no service listens, it runs the gear in place.
+import { hostname, homedir, tmpdir, userInfo } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { EffectRef } from "@minamorl/berylx";
+import { envelope, log, uuidv7 } from "./clock.ts";
+import * as effects from "./effects.ts";
+import { moduleRef, runSubmission, submission } from "./module.ts";
+import { serve, submitTo } from "./service.ts";
+import type { Envelope, Outcome, Policy, Port, Transport } from "./types.ts";
 
-const USAGE = `gear ${VERSION}
+/** What a GEAR_CONFIG module may export. Machines and transports live outside the library. */
+interface Config {
+  readonly sites?: Readonly<Record<string, Transport>>;
+  readonly policy?: Policy;
+  readonly ports?: readonly Port[];
+  readonly allow?: readonly EffectRef<any, any>[];
+  readonly machine?: string;
+}
 
-usage:
-  gear run [--on SITE] [--allow NAMES] [--journal FILE] [--max-ticks N] [--seed S] [--inline] PROGRAM[#EXPORT] [JSON]
-  gear submit [--allow NAMES] PROGRAM[#EXPORT] [JSON]
-  gear serve [--stdio] [--allow NAMES] [--name NAME]
-
-common options:
-  --state DIR    service state directory (default $GEAR_STATE or ~/.local/state/gear)
-  --sites FILE   machine list and transport (default $GEAR_SITES)
-  --allow NAMES  comma-separated effect names (default: every effect the program can name)
+const USAGE = `usage:
+  gear run [--on SITE] [--allow EFFECTS] [--seed N] [--inline] PROGRAM [INPUT_JSON]
+  gear submit [--allow EFFECTS] [--inline] PROGRAM [INPUT_JSON]
+  gear serve [--socket PATH] [--state DIR]
+env: GEAR_SOCKET, GEAR_STATE, GEAR_CONFIG (a module exporting sites, policy, ports, allow, machine)
 `;
 
-const EXIT: Record<Result<unknown>["state"], number> = {
-  done: 0,
-  failed: 1,
-  denied: 2,
-  suspended: 3,
-};
+const EXIT = { done: 0, failed: 1, usage: 2, denied: 3, suspended: 4 } as const;
 
-function log(level: string, msg: string, trace_id: string, extra = {}): void {
-  process.stderr.write(
-    JSON.stringify({
-      ts: new Date().toISOString(),
-      level,
-      trace_id,
-      msg,
-      ...extra,
-    }) + "\n",
-  );
+function parseArgs(argv: readonly string[]) {
+  const flags = new Map<string, string | true>();
+  const rest: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--inline") flags.set("inline", true);
+    else if (a.startsWith("--")) {
+      const v = argv[++i];
+      if (v === undefined) throw new Error(`${a} needs a value`);
+      flags.set(a.slice(2), v);
+    } else rest.push(a);
+  }
+  return { flags, rest };
 }
 
-function print(value: unknown): void {
-  process.stdout.write(JSON.stringify(value) + "\n");
+async function loadConfig(): Promise<Config> {
+  const path = process.env.GEAR_CONFIG;
+  if (!path) return {};
+  return (await import(pathToFileURL(resolve(path)).href)) as Config;
 }
 
-type Flags = {
-  on?: string;
-  allow?: string;
-  journal?: string;
-  "max-ticks"?: string;
-  seed?: string;
-  inline?: boolean;
-  state?: string;
-  sites?: string;
-  stdio?: boolean;
-  name?: string;
-  help?: boolean;
-};
-
-async function context(flags: Flags) {
-  const dir =
-    flags.state ??
-    process.env.GEAR_STATE ??
-    join(homedir(), ".local", "state", "gear");
-  const sitesPath = flags.sites ?? process.env.GEAR_SITES;
-  const file = sitesPath === undefined ? undefined : await readSites(sitesPath);
-  const self = flags.name ?? file?.self ?? hostname();
-  const sites: Sites | undefined =
-    file === undefined ? undefined : sitesFrom(file, self);
-  const origin: Origin = { machine: self, user: userInfo().username };
-  return { dir, sites, self, origin };
-}
-
-function allowed(flags: Flags, loaded: Loaded): AnyEffect[] {
-  const known = new Map<string, AnyEffect>();
-  for (const e of [...builtins, ...loaded.effects]) known.set(e.effect, e);
-  if (flags.allow === undefined) return [...known.values()];
-  return flags.allow
+function allowList(
+  flag: string | true | undefined,
+  config: Config,
+): readonly EffectRef<any, any>[] {
+  const known = [...effects.all, ...(config.allow ?? [])];
+  if (typeof flag !== "string") return config.allow ?? effects.all;
+  return flag
     .split(",")
-    .map((n) => n.trim())
     .filter((n) => n !== "")
-    .map((n) => {
-      const e = known.get(n) ?? known.get(`gear.${n}`);
-      if (e === undefined)
-        throw envelope("unknown_effect", `no effect named ${n}`, "");
+    .map((name) => {
+      const e = known.find((k) => k.tag === name || k.tag === `gear.${name}`);
+      if (!e) throw new Error(`unknown effect "${name}"`);
       return e;
     });
 }
 
-function parseInput(text: string | undefined, trace: string): unknown {
-  if (text === undefined) return undefined;
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw envelope("bad_input", "the input argument is not JSON", trace);
-  }
+function print(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
-function submission(
-  loaded: Loaded,
-  input: unknown,
-  origin: Origin,
-  allow: readonly AnyEffect[],
-): Submission {
-  const json = input === undefined ? undefined : asJson(input);
-  return {
-    module: loaded.module,
-    export: loaded.export,
-    at: [],
-    shape: shape(loaded.gear),
-    ...(json === undefined ? {} : { input: json }),
-    origin,
-    authority: {
-      allow: allow.map((e) => e.effect),
-      depth: DEFAULT_DEPTH,
-      budget: null,
-    },
-  };
-}
-
-function refused(
-  admission: { code: string; message: string },
-  trace: string,
-): Result<never> {
-  return {
-    state: "denied",
-    reason: envelope(admission.code, admission.message, trace),
-  };
-}
-
-async function runInline(
-  flags: Flags,
-  loaded: Loaded,
-  raw: unknown,
-  ctx: Awaited<ReturnType<typeof context>>,
-  allow: AnyEffect[],
-  trace: string,
-): Promise<Result<unknown>> {
-  let input: unknown;
-  if (raw !== undefined) {
-    const admitted = admitInput(loaded.gear, raw);
-    if (!admitted.ok) return refused(admitted, trace);
-    input = admitted.value;
-  }
-  // --on wraps the export in on(); when the export already is an on node the inner one wins,
-  // the export runs as it is and its addresses stay rooted at the export.
-  const wrapped = flags.on !== undefined && loaded.gear.gear !== "on";
-  const target: Node = wrapped
-    ? on(flags.on as string, loaded.gear)
-    : loaded.gear;
-  const maxTicks =
-    flags["max-ticks"] === undefined ? undefined : Number(flags["max-ticks"]);
-  return run(target, input, {
-    allow,
-    origin: ctx.origin,
-    program: {
-      module: loaded.module,
-      export: loaded.export,
-      at: wrapped ? null : [],
-    },
-    ...(flags.journal === undefined
-      ? {}
-      : { journal: fileJournal(flags.journal) }),
-    ...(maxTicks === undefined ? {} : { maxTicks }),
-    ...(flags.seed === undefined ? {} : { seed: flags.seed }),
-    ...(ctx.sites === undefined ? {} : { sites: ctx.sites }),
+function fail(
+  code: string,
+  message: string,
+  exit: number = EXIT.usage,
+): number {
+  print({
+    state: "failed",
+    error: envelope(code, message, uuidv7()) satisfies Envelope,
   });
+  return exit;
 }
 
-async function commandRun(
-  flags: Flags,
-  args: string[],
-  submitOnly: boolean,
-): Promise<number> {
-  const trace = ulid();
-  const [spec, inputText] = args;
-  if (spec === undefined) {
-    process.stderr.write(USAGE);
-    return 64;
-  }
-  const ctx = await context(flags);
-  const loaded = await loadProgram(spec, process.cwd(), trace);
-  if (!("gear" in loaded)) {
-    print({ state: "failed", error: loaded });
-    return 1;
-  }
-  const raw = parseInput(inputText, trace);
-  if (raw !== undefined) {
-    // outside input is refused here before it goes anywhere; the service checks again on intake
-    const admitted = admitInput(loaded.gear, raw);
-    if (!admitted.ok) {
-      const result = refused(admitted, trace);
-      print(result);
-      return EXIT[result.state];
-    }
-  }
-  const allow = allowed(flags, loaded);
-  const viaService =
-    flags.inline !== true &&
-    flags.on === undefined &&
-    flags.journal === undefined &&
-    (await ping(ctx.dir));
-  if (viaService) {
-    const reply = await request(ctx.dir, {
-      op: "submit",
-      key: ulid(),
-      submission: submission(loaded, raw, ctx.origin, allow),
-      wait: !submitOnly,
-    });
-    if (reply === undefined) {
-      print({
-        state: "failed",
-        error: envelope("service_lost", "the service closed", trace),
-      });
-      return 1;
-    }
-    print(reply);
-    if (submitOnly || reply.scheduled === true)
-      return reply.ok === true ? 0 : 1;
-    const state = (
-      reply.result as { state?: Result<unknown>["state"] } | undefined
-    )?.state;
-    return state === undefined ? 1 : EXIT[state];
-  }
-  const result = await runInline(flags, loaded, raw, ctx, allow, trace);
-  print(result);
-  return EXIT[result.state];
-}
+const socketPath = () =>
+  process.env.GEAR_SOCKET ?? join(tmpdir(), `gear-${userInfo().uid}.sock`);
 
-async function commandServe(flags: Flags): Promise<number> {
-  const ctx = await context(flags);
-  const allow =
-    flags.allow === undefined
-      ? null
-      : flags.allow
-          .split(",")
-          .map((n) => n.trim())
-          .filter((n) => n !== "")
-          .map((n) => (n.includes(".") ? n : `gear.${n}`));
-  if (flags.stdio === true) {
-    // Transport endpoint: forward to the resident service when one listens, otherwise work in-process.
-    const resident = await ping(ctx.dir);
-    const svc = resident
-      ? undefined
-      : service({
-          dir: ctx.dir,
-          self: ctx.self,
-          allow,
-          transient: true,
-          ...(ctx.sites === undefined ? {} : { sites: ctx.sites }),
-        });
-    await svc?.start();
-    const lines = createInterface({ input: process.stdin });
-    const pending: Promise<void>[] = [];
-    for await (const line of lines) {
-      if (line.trim() === "") continue;
-      pending.push(
-        (async () => {
-          let out: string;
-          if (svc === undefined) {
-            let parsed: unknown;
-            try {
-              parsed = JSON.parse(line);
-            } catch {
-              parsed = undefined;
-            }
-            const reply =
-              parsed === undefined ||
-              typeof parsed !== "object" ||
-              parsed === null
-                ? undefined
-                : await request(ctx.dir, parsed as Record<string, unknown>);
-            out = JSON.stringify(
-              reply ?? {
-                ok: false,
-                error: envelope(
-                  "service_lost",
-                  "the resident service did not answer",
-                  "",
-                ),
-              },
-            );
-          } else out = await svc.handle(line);
-          process.stdout.write(out + "\n");
-        })(),
-      );
-    }
-    await Promise.all(pending);
-    await svc?.idle();
-    return 0;
-  }
-  const svc = service({
-    dir: ctx.dir,
-    self: ctx.self,
-    allow,
-    ...(ctx.sites === undefined ? {} : { sites: ctx.sites }),
-  });
-  await svc.start();
-  const server = await listen(svc, ctx.dir);
-  const trace = ulid();
-  log("info", "gear service listening", trace, {
-    dir: ctx.dir,
-    self: ctx.self,
-  });
-  await new Promise<void>((resolve) => {
-    const stop = () => {
-      svc.stop();
-      server.close(() => resolve());
-    };
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
-  });
-  log("info", "gear service stopped", trace);
-  return 0;
-}
-
-export async function main(argv: string[]): Promise<number> {
-  const [command, ...rest] = argv;
-  let parsed;
-  try {
-    parsed = parseArgs({
-      args: rest,
-      allowPositionals: true,
-      options: {
-        on: { type: "string" },
-        allow: { type: "string" },
-        journal: { type: "string" },
-        "max-ticks": { type: "string" },
-        seed: { type: "string" },
-        inline: { type: "boolean" },
-        state: { type: "string" },
-        sites: { type: "string" },
-        stdio: { type: "boolean" },
-        name: { type: "string" },
-        help: { type: "boolean" },
-      },
-    });
-  } catch (error) {
-    process.stderr.write(`${(error as Error).message}\n${USAGE}`);
-    return 64;
-  }
-  const flags = parsed.values as Flags;
-  if (flags.help === true || command === undefined || command === "help") {
+async function main(argv: readonly string[]): Promise<number> {
+  const [command, ...args] = argv;
+  if (command === undefined || command === "--help" || command === "-h") {
     process.stdout.write(USAGE);
-    return command === undefined ? 64 : 0;
+    return command === undefined ? EXIT.usage : EXIT.done;
   }
+  let parsed: ReturnType<typeof parseArgs>;
   try {
-    switch (command) {
-      case "run":
-        return await commandRun(flags, parsed.positionals, false);
-      case "submit":
-        return await commandRun(flags, parsed.positionals, true);
-      case "serve":
-        return await commandServe(flags);
-      case "version":
-        process.stdout.write(VERSION + "\n");
-        return 0;
-      default:
-        process.stderr.write(USAGE);
-        return 64;
-    }
-  } catch (error) {
-    const e: ErrorEnvelope = toEnvelope(error, ulid(), "cli_error");
-    print({ state: "failed", error: e });
-    return 1;
+    parsed = parseArgs(args);
+  } catch (e) {
+    return fail("usage", (e as Error).message);
   }
+  const { flags, rest } = parsed;
+  const config = await loadConfig();
+
+  if (command === "serve") {
+    const service = await serve({
+      socket:
+        typeof flags.get("socket") === "string"
+          ? (flags.get("socket") as string)
+          : socketPath(),
+      state:
+        typeof flags.get("state") === "string"
+          ? (flags.get("state") as string)
+          : (process.env.GEAR_STATE ??
+            join(homedir(), ".local", "state", "gear")),
+      allow: config.allow ?? effects.all,
+      machine: config.machine ?? hostname(),
+      ...(config.policy ? { policy: config.policy } : {}),
+      ...(config.ports ? { ports: config.ports } : {}),
+      ...(config.sites ? { sites: config.sites } : {}),
+    });
+    await new Promise<void>((done) => {
+      const stop = () => void service.close().then(done);
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+    });
+    return EXIT.done;
+  }
+
+  if (command !== "run" && command !== "submit")
+    return fail("usage", USAGE.trim());
+  const [program, inputText = "{}"] = rest;
+  if (program === undefined) return fail("usage", USAGE.trim());
+  let input: unknown;
+  let allow: readonly EffectRef<any, any>[];
+  try {
+    input = JSON.parse(inputText);
+    allow = allowList(flags.get("allow"), config);
+  } catch (e) {
+    return fail("usage", (e as Error).message);
+  }
+  let ref;
+  try {
+    ref = moduleRef(program);
+  } catch (e) {
+    return fail("module_not_found", String(e));
+  }
+  const site = flags.get("on");
+  const trace_id = uuidv7();
+  const sub = submission(ref, input, {
+    origin: {
+      machine: config.machine ?? hostname(),
+      submitter: userInfo().username,
+    },
+    allow,
+    ...(typeof site === "string" ? { on: site } : {}),
+    trace_id,
+  });
+  const wait = command === "run";
+  const reply = flags.get("inline")
+    ? null
+    : await submitTo(socketPath(), sub, wait);
+  if (reply && !reply.ok) {
+    print({ state: "denied", reason: reply.error });
+    return EXIT.denied;
+  }
+  if (reply && !reply.outcome) {
+    print({ ticket: reply.ticket });
+    return EXIT.done;
+  }
+  if (!reply) log("info", "no service; running in place", trace_id);
+  const seed = flags.get("seed");
+  const outcome: Outcome =
+    reply?.outcome ??
+    (await runSubmission(sub, {
+      allow,
+      machine: config.machine ?? hostname(),
+      ...(typeof seed === "string" ? { seed: Number(seed) } : {}),
+      ...(config.policy ? { policy: config.policy } : {}),
+      ...(config.ports ? { ports: config.ports } : {}),
+      ...(config.sites ? { sites: config.sites } : {}),
+    }));
+  print(outcome.result);
+  return EXIT[outcome.result.state];
 }
 
-process.exitCode = await main(process.argv.slice(2));
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (e: unknown) => {
+    process.exitCode = fail("cli_crashed", String(e), EXIT.failed);
+  },
+);

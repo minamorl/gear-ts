@@ -1,698 +1,614 @@
-import { op, pure, runAsync, type Effect as Flow } from "@minamorl/darkcore";
-import { hostname, userInfo } from "node:os";
-import { remote } from "./effects.ts";
-import { isEntry, portable, shape } from "./gear.ts";
+// The container side: one run's life (submitted → admitted | denied → running →
+// suspended ⇄ running → done | failed), admission before every effect, receipts
+// in the journal, and replay from the journal.
 import {
-  FORMAT,
-  isResult,
-  memoryJournal,
-  readJournal,
-  type JournalRecord,
-  type Outcome,
-  type ReceiptRecord,
-  type RunRecord,
-} from "./journal.ts";
-import type {
-  AdmissionRequest,
-  AnyEffect,
-  Decision,
-  Effect,
-  ErrorEnvelope,
-  Gear,
-  Io,
-  Journal,
-  Json,
-  MachineNode,
-  Node,
-  OnNode,
-  Origin,
-  Policy,
-  Program,
-  RemoteReply,
-  Result,
-  RunOptions,
-  Sites,
-  Submission,
-} from "./types.ts";
+  ControlSignal,
+  EffectTree,
+  Err,
+  Focus,
+  ResultOps,
+  type BerylxNode,
+  type Darkcore,
+  type EffectRef,
+  type Result,
+} from "@minamorl/berylx";
 import {
-  asJson,
   canonical,
+  coded,
   envelope,
-  isRecord,
-  toEnvelope,
-  ulid,
-} from "./util.ts";
+  envelopeOf,
+  newSeed,
+  randomAt,
+  utc,
+  uuidv7,
+} from "./clock.ts";
+import { remote } from "./effects.ts";
+import {
+  CRON,
+  ON,
+  indexTree,
+  metaOf,
+  placementConflict,
+  type ControlPayload,
+} from "./gear.ts";
+import { checkEntry } from "./journal.ts";
+import { defaultPorts } from "./ports.ts";
+import type {
+  AuthorityData,
+  CronArm,
+  Entry,
+  Envelope,
+  Gear,
+  JournalSink,
+  ModuleRef,
+  Origin,
+  Outcome,
+  Policy,
+  Port,
+  PortContext,
+  Question,
+  RunResult,
+  RunState,
+  Submission,
+  Suspend,
+  Transport,
+  Verdict,
+} from "./types.ts";
 
-export const DEFAULT_DEPTH = 8;
+export interface RunOptions {
+  /** The effects this run may perform: the authority ceiling. Nothing else is allowed. */
+  readonly allow?: readonly EffectRef<any, any>[];
+  /** Admission policy; admits everything inside the ceiling when omitted. */
+  readonly policy?: Policy;
+  /** Extra or replacing ports, in an explicit list. */
+  readonly ports?: readonly Port[];
+  /** Transports to named sites, supplied from outside the library. */
+  readonly sites?: Readonly<Record<string, Transport>>;
+  readonly journal?: JournalSink;
+  readonly seed?: number;
+  readonly origin?: Origin;
+  /** This machine's name, used as the origin of submissions to other sites. */
+  readonly machine?: string;
+  /** How many times the run may descend to another site (default 4). */
+  readonly depth?: number;
+  /** How many effects the run may start; unlimited when omitted. */
+  readonly budget?: number | null;
+  /** The module the gear came from; needed for on() and checked on replay. */
+  readonly module?: { readonly ref: ModuleRef; readonly root: BerylxNode<any> };
+  /** Set by a service: cron nodes arm schedules instead of running once. */
+  readonly arm?: (arm: CronArm) => void;
+  /** Aborting suspends the run at its next effect. */
+  readonly signal?: AbortSignal;
+  readonly trace_id?: string;
+}
 
-type Address = readonly number[] | null;
+/** Admits everything inside the authority ceiling. */
+export const admitAll: Policy = Object.freeze({
+  judge: (): Verdict => ({ admit: true }),
+});
 
-export type Context = {
-  readonly run: string;
-  readonly seed: string;
-  readonly origin: Origin;
-  readonly allow: ReadonlyMap<string, AnyEffect>;
-  readonly policy: Policy | undefined;
-  readonly program: Program | undefined;
-  readonly sites: Sites | undefined;
-  readonly depth: number;
-  readonly maxTicks: number | null;
-  readonly ticks: ReadonlySet<string>;
-  readonly replay: ReadonlyMap<string, ReceiptRecord>;
-  readonly used: Set<string>;
-  readonly end: Result<unknown> | null;
-  budget: number | null;
-  live: number;
-  clock: number;
-  prev: string | null;
-  halt: Result<never> | null;
-  queue: Promise<void>;
-  writeError: ErrorEnvelope | null;
-  readonly journal: Journal;
+type ReceiptEntry = Extract<Entry, { kind: "receipt" }>;
+type Signal = {
+  readonly kind: "suspend" | "deny" | "fail";
+  readonly envelope: Envelope;
 };
 
-const now = () => new Date().toISOString();
+const signals = new WeakMap<object, Signal>();
 
-export function localOrigin(): Origin {
-  return { machine: hostname(), user: userInfo().username };
+function raise(kind: Signal["kind"], env: Envelope): never {
+  const s = new ControlSignal(env.message);
+  signals.set(s, { kind, envelope: env });
+  throw s;
 }
 
-function failed(
-  code: string,
-  message: string,
-  trace: string,
-  details: { readonly [key: string]: unknown } = {},
-): Result<never> {
-  return {
-    state: "failed",
-    error: envelope(code, message, trace, details),
-  };
-}
-
-function denied(
-  code: string,
-  message: string,
-  trace: string,
-  details: { readonly [key: string]: unknown } = {},
-): Result<never> {
-  return {
-    state: "denied",
-    reason: envelope(code, message, trace, details),
-  };
-}
-
-function write(ctx: Context, record: JournalRecord): void {
-  const line = JSON.stringify(record);
-  ctx.queue = ctx.queue
-    .then(() => ctx.journal.append([line]))
-    .catch((error: unknown) => {
-      ctx.writeError ??= toEnvelope(error, ctx.run, "journal_write_failed");
-    });
-}
-
-/**
- * Open a run over a journal: start a new one, or pick up the recorded one.
- * The journal is the only source of truth; a recorded run is replayed, never trusted from memory.
- */
-export async function open(
-  input: unknown,
-  options: RunOptions,
-): Promise<Context | Result<never>> {
-  const trace = ulid();
-  const journal = options.journal ?? memoryJournal();
-  const allow = new Map<string, AnyEffect>();
-  for (const effect of options.allow) {
-    const seen = allow.get(effect.effect);
-    if (seen !== undefined && seen !== effect)
-      return failed(
-        "duplicate_effect",
-        `two different effects are named "${effect.effect}"`,
-        trace,
-        { effect: effect.effect },
-      );
-    allow.set(effect.effect, effect);
-  }
-  let lines: readonly string[];
-  try {
-    lines = await journal.read();
-  } catch (error) {
-    return {
-      state: "failed",
-      error: toEnvelope(error, trace, "journal_read_failed"),
-    };
-  }
-  const read = readJournal(lines);
-  if (!read.ok)
-    return failed(
-      read.code,
-      read.code === "legacy_journal"
-        ? "the journal was not written by gear/1 and is not read back"
-        : "a journal record could not be read",
-      trace,
-      { line: read.line },
-    );
-  const header = read.records[0] as RunRecord | undefined;
-  const writer = options.program?.module ?? null;
-  const inputJson = input === undefined ? undefined : asJson(portable(input));
-  if (header !== undefined) {
-    if ((header.writer?.hash ?? null) !== (writer?.hash ?? null))
-      return failed(
-        "replay_refused",
-        "the journal was written by a different module",
-        header.run,
-        { recorded: header.writer, current: writer },
-      );
-    if (
-      header.input !== undefined &&
-      canonical(header.input) !== canonical(inputJson)
-    )
-      return failed(
-        "replay_mismatch",
-        "the input differs from the recorded input",
-        header.run,
-      );
-  }
-  const ticks = new Set<string>();
-  const replay = new Map<string, ReceiptRecord>();
-  let prev: string | null = null;
-  let end: Result<unknown> | null = null;
-  for (const r of read.records) {
-    if (r.t === "tick") ticks.add(`${r.at}:${r.n}`);
-    else if (r.t === "receipt") {
-      replay.set(r.call, r);
-      prev = r.id;
-    } else if (r.t === "end") end = r.result as Result<unknown>;
-  }
-  const ctx: Context = {
-    run: header?.run ?? trace,
-    seed: header?.seed ?? options.seed ?? ulid(),
-    origin: header?.origin ?? options.origin ?? localOrigin(),
-    allow,
-    policy: options.policy,
-    program: options.program,
-    sites: options.sites,
-    depth: options.depth ?? DEFAULT_DEPTH,
-    maxTicks: options.maxTicks ?? null,
-    ticks,
-    replay,
-    used: new Set(),
-    end,
-    budget: options.budget ?? null,
-    live: 0,
-    clock: 0,
-    prev,
-    halt: null,
-    queue: Promise.resolve(),
-    writeError: null,
-    journal,
-  };
-  if (header === undefined) {
-    const record: RunRecord = {
-      t: "run",
-      format: FORMAT,
-      run: ctx.run,
-      ts: now(),
-      seed: ctx.seed,
-      writer,
-      origin: ctx.origin,
-      ...(inputJson === undefined ? {} : { input: inputJson }),
-    };
-    write(ctx, record);
-  }
-  return ctx;
-}
-
-const keyOf = (address: Address) =>
-  address === null ? "~" : "/" + address.join("/");
-const childOf = (address: Address, index: number): readonly number[] =>
-  address === null ? [] : [...address, index];
-
-function grounds(
-  ctx: Context,
-  decision: Decision,
-  budget: number | null,
-): Json {
-  return {
-    admission: decision as Json,
-    policy: ctx.policy === undefined ? "none" : "custom",
-    authority: {
-      allow: [...ctx.allow.keys()],
-      budget,
-      depth: ctx.depth,
-    },
-    origin: ctx.origin,
-  };
-}
-
-function denial(ctx: Context, decision: Decision, request: AdmissionRequest) {
-  const reason =
-    decision.admit === false
-      ? envelope(
-          decision.reason,
-          `effect "${request.effect}" was not admitted`,
-          ctx.run,
-          { effect: request.effect, call: request.call, ...decision.details },
-        )
-      : envelope("denied", "denied", ctx.run);
-  return { kind: "denied", reason } as const;
-}
-
-/** Perform one effect: admission, execution, receipt. Interpreted by darkcore; replay swaps the handlers. */
-export async function perform<I, O>(
-  ctx: Context,
-  effect: Effect<I, O>,
-  input: I,
-  call: string,
-): Promise<O> {
-  if (ctx.halt !== null) throw haltReason(ctx.halt);
-  const json = input === undefined ? null : asJson(input);
-  if (json === undefined) {
-    ctx.halt = failed(
-      "unserializable_input",
-      `the input of "${effect.effect}" is not JSON data`,
-      ctx.run,
-      { call },
-    );
-    throw haltReason(ctx.halt);
-  }
-  const request: AdmissionRequest = {
-    effect: effect.effect,
-    input: json,
-    origin: ctx.origin,
-    run: ctx.run,
-    call,
-  };
-  const recorded = ctx.replay.get(call);
-  if (
-    recorded !== undefined &&
-    (recorded.effect !== effect.effect ||
-      canonical(recorded.input) !== canonical(json))
-  ) {
-    ctx.halt = failed(
-      "replay_mismatch",
-      "the call differs from the recorded call",
-      ctx.run,
-      {
-        call,
-        recorded: { effect: recorded.effect, input: recorded.input },
-        current: { effect: effect.effect, input: json },
-      },
-    );
-    throw haltReason(ctx.halt);
-  }
-  const flow: Flow<Outcome> = op("admit", request, (decision: Decision) =>
-    decision.admit
-      ? op("execute", request, (outcome: Outcome) =>
-          op("record", { decision, outcome }, () => pure(outcome)),
-        )
-      : op(
-          "record",
-          { decision, outcome: denial(ctx, decision, request) },
-          () => pure<Outcome>(denial(ctx, decision, request)),
-        ),
-  );
-  const outcome = await runAsync(
-    flow,
-    recorded === undefined
-      ? live(ctx, effect as AnyEffect, input, request)
-      : replayed(ctx, recorded),
-  );
-  if (outcome.kind === "value") return outcome.value as O;
-  if (outcome.kind === "error") throw outcome.error;
-  ctx.halt ??= { state: "denied", reason: outcome.reason };
-  throw outcome.reason;
-}
-
-function haltReason(halt: Result<never>): ErrorEnvelope {
-  if (halt.state === "denied") return halt.reason;
-  if (halt.state === "failed") return halt.error;
-  return envelope("halted", "the run is halting", "");
-}
-
-function live(
-  ctx: Context,
-  effect: AnyEffect,
-  input: unknown,
-  request: AdmissionRequest,
-) {
-  // the budget left right after this call was counted at its start
-  let budgetAtStart: number | null = ctx.budget;
-  return {
-    admit: async (): Promise<Decision> => {
-      if (ctx.allow.get(effect.effect) !== effect)
-        return { admit: false, reason: "not_allowed" };
-      if (ctx.budget !== null && ctx.budget <= 0)
-        return { admit: false, reason: "budget_exhausted" };
-      if (ctx.policy === undefined) return { admit: true };
-      try {
-        return await ctx.policy.judge(request);
-      } catch (error) {
-        return {
-          admit: false,
-          reason: "policy_error",
-          details: { message: toEnvelope(error, ctx.run).message },
-        };
-      }
-    },
-    execute: async (): Promise<Outcome> => {
-      if (ctx.budget !== null) {
-        // another branch spent the budget while this call waited for the policy
-        if (ctx.budget <= 0)
-          return denial(
-            ctx,
-            { admit: false, reason: "budget_exhausted" },
-            request,
-          );
-        ctx.budget -= 1;
-      }
-      budgetAtStart = ctx.budget;
-      try {
-        const value = await effect.handle(input as never, {
-          run: ctx.run,
-          call: request.call,
-          seed: ctx.seed,
-          sites: ctx.sites,
-        });
-        const json = value === undefined ? null : asJson(value);
-        if (json === undefined)
-          return {
-            kind: "error",
-            error: envelope(
-              "unserializable_value",
-              `effect "${effect.effect}" returned a value that is not JSON data`,
-              ctx.run,
-            ),
-          };
-        return { kind: "value", value: json };
-      } catch (error) {
-        return {
-          kind: "error",
-          error: toEnvelope(error, ctx.run, "effect_error"),
-        };
-      }
-    },
-    record: ({
-      decision,
-      outcome,
-    }: {
-      decision: Decision;
-      outcome: Outcome;
-    }) => {
-      const id = ulid();
-      write(ctx, {
-        t: "receipt",
-        id,
-        run: ctx.run,
-        prev: ctx.prev,
-        call: request.call,
-        effect: request.effect,
-        input: request.input as Json,
-        outcome,
-        grounds: grounds(ctx, decision, budgetAtStart),
-        clock: ctx.clock,
-        ts: now(),
-      });
-      ctx.prev = id;
-      return null;
-    },
-  };
-}
-
-function replayed(ctx: Context, recorded: ReceiptRecord) {
-  ctx.used.add(recorded.call);
-  return {
-    admit: (): Decision =>
-      recorded.outcome.kind === "denied"
-        ? { admit: false, reason: recorded.outcome.reason.code }
-        : { admit: true },
-    execute: (): Outcome => {
-      if (ctx.budget !== null) ctx.budget -= 1;
-      return recorded.outcome;
-    },
-    record: () => null,
-  };
-}
-
-function ioFor(ctx: Context, stepKey: string): Io {
-  let k = 0;
-  return (effect, ...input) =>
-    perform(ctx, effect, input[0] as never, `${stepKey}.${k++}`);
-}
-
-/** Drive one step of a machine against a context (used by services that advance machines explicitly). */
-export function stepIo(ctx: Context, key: string): Io {
-  return ioFor(ctx, key);
-}
-
-async function execMachine(
-  ctx: Context,
-  node: MachineNode,
-  input: unknown,
-  address: Address,
-): Promise<Result<unknown>> {
-  const key = keyOf(address);
-  let state: unknown;
-  try {
-    state = await (node.init as (input: unknown) => unknown)(input);
-  } catch (error) {
-    return { state: "failed", error: toEnvelope(error, ctx.run) };
-  }
-  const step = node.step as (
-    s: unknown,
-    e: { tick: number },
-    io: Io,
-  ) => unknown;
-  for (let n = 0; ; n++) {
-    if (ctx.halt !== null) return ctx.halt;
-    const tickKey = `${key}:${n}`;
-    if (!ctx.ticks.has(tickKey)) {
-      if (ctx.maxTicks !== null && ctx.live >= ctx.maxTicks)
-        return { state: "suspended" };
-      ctx.live += 1;
-      write(ctx, {
-        t: "tick",
-        run: ctx.run,
-        at: key,
-        n,
-        clock: ctx.clock,
-        ts: now(),
-      });
-    }
-    ctx.clock += 1;
-    let r: unknown;
-    try {
-      r = await step(state, { tick: n }, ioFor(ctx, tickKey));
-    } catch (error) {
-      if (ctx.halt !== null) return ctx.halt;
-      return { state: "failed", error: toEnvelope(error, ctx.run) };
-    }
-    if (ctx.halt !== null) return ctx.halt;
-    if (isRecord(r) && "done" in r) return { state: "done", value: r.done };
-    if (isRecord(r) && "next" in r) {
-      state = r.next;
-      continue;
-    }
-    return failed(
-      "bad_step",
-      "step must return { done } or { next }",
-      ctx.run,
-      {
-        at: key,
-      },
-    );
-  }
-}
-
-function isReply(v: unknown): v is RemoteReply {
+function isSuspend(raw: unknown): raw is Suspend {
   return (
-    isRecord(v) &&
-    isResult(v.result) &&
-    typeof v.run === "string" &&
-    (v.receipt === null || typeof v.receipt === "string")
+    raw !== null &&
+    typeof raw === "object" &&
+    typeof (raw as { suspend?: unknown }).suspend === "string" &&
+    Object.keys(raw).length === 1
   );
 }
 
-async function execOn(
-  ctx: Context,
-  node: OnNode,
-  input: unknown,
-  address: Address,
-): Promise<Result<unknown>> {
-  const body = childOf(address, 0);
-  const sites = ctx.sites;
-  const found = sites === undefined ? [] : sites.resolve(node.site);
-  if (sites === undefined || found.length !== 1)
-    return denied(
-      found.length === 0 ? "site_unresolved" : "site_ambiguous",
-      `site "${node.site}" does not name exactly one machine`,
-      ctx.run,
-      { site: node.site, candidates: found },
-    );
-  const target = found[0] as string;
-  if (target === sites.self) return exec(ctx, node.body, input, body);
-  if (ctx.program === undefined)
-    return failed(
-      "no_module_ref",
-      "running on another machine needs the program module",
-      ctx.run,
-    );
-  if (ctx.depth <= 0)
-    return denied("depth_exhausted", "the submission depth ran out", ctx.run);
-  // the other machine checks the input with its own entry parse
-  const json = input === undefined ? undefined : asJson(portable(input));
-  if (input !== undefined && json === undefined)
-    return failed(
-      "unserializable_input",
-      "the input sent to another machine must be JSON data",
-      ctx.run,
-    );
-  const submission: Submission = {
-    module: ctx.program.module,
-    export: ctx.program.export,
-    at: body,
-    shape: shape(node.body),
-    ...(json === undefined ? {} : { input: json }),
-    origin: ctx.origin,
-    authority: {
-      allow: [...ctx.allow.keys()],
-      depth: ctx.depth - 1,
-      budget: ctx.budget,
-    },
-  };
-  let reply: unknown;
+function judge(policy: Policy, q: Question): Verdict {
   try {
-    reply = await perform(
-      ctx,
-      remote,
-      { machine: target, submission },
-      `${keyOf(address)}:on`,
-    );
-  } catch (error) {
-    if (ctx.halt !== null) return ctx.halt;
-    return { state: "failed", error: toEnvelope(error, ctx.run) };
-  }
-  if (!isReply(reply))
-    return failed("bad_reply", "the remote reply is malformed", ctx.run);
-  return reply.result;
-}
-
-async function execNode(
-  ctx: Context,
-  node: Node,
-  input: unknown,
-  address: Address,
-): Promise<Result<unknown>> {
-  switch (node.gear) {
-    case "noop":
-      return { state: "done", value: input };
-    case "machine":
-      return execMachine(ctx, node, input, address);
-    case "seq": {
-      let value = input;
-      for (const [i, part] of node.parts.entries()) {
-        const r = await exec(ctx, part, value, childOf(address, i));
-        if (r.state !== "done") return r;
-        value = r.value;
-      }
-      return { state: "done", value };
-    }
-    case "par": {
-      const results = await Promise.all(
-        node.parts.map((part, i) =>
-          exec(
-            ctx,
-            part,
-            isEntry(input) ? input.values[i] : input,
-            childOf(address, i),
-          ),
-        ),
-      );
-      for (const state of ["failed", "denied", "suspended"] as const) {
-        const hit = results.find((r) => r.state === state);
-        if (hit !== undefined) return hit;
-      }
-      return {
-        state: "done",
-        value: results.map((r) => (r as { value: unknown }).value),
-      };
-    }
-    case "cron":
-      return exec(ctx, node.body, input, childOf(address, 0));
-    case "on":
-      return execOn(ctx, node, input, address);
+    return policy.judge(q);
+  } catch (e) {
+    return { admit: false, code: "policy_error", message: String(e) };
   }
 }
 
-async function exec(
-  ctx: Context,
-  node: Node,
-  input: unknown,
-  address: Address,
-): Promise<Result<unknown>> {
-  try {
-    return await execNode(ctx, node, input, address);
-  } catch (error) {
-    return { state: "failed", error: toEnvelope(error, ctx.run) };
-  }
-}
-
-/** Close a run: check the replay was used up, flush the journal, record the end. */
-export async function close(
-  ctx: Context,
-  result: Result<unknown>,
-): Promise<Result<unknown>> {
-  let out = result;
-  if (
-    (out.state === "done" || out.state === "denied") &&
-    ctx.used.size < ctx.replay.size
-  ) {
-    const unused = [...ctx.replay.keys()].filter((c) => !ctx.used.has(c));
-    out = failed(
-      "replay_mismatch",
-      "recorded calls were not made again",
-      ctx.run,
-      { unused },
-    );
-  }
-  await ctx.queue;
-  if (ctx.writeError !== null)
-    return { state: "failed", error: ctx.writeError };
-  if (out.state !== "suspended") {
-    const json = asJson(out);
-    if (json !== undefined) {
-      write(ctx, { t: "end", run: ctx.run, result: json, ts: now() });
-      await ctx.queue;
-      if (ctx.writeError !== null)
-        return { state: "failed", error: ctx.writeError };
-    }
-  }
-  return out;
-}
-
-/**
- * Run a gear once. Effects are allowed by value; the result is one state.
- * Given a journal that already holds this run, the run resumes by replaying it.
- */
+/** Run a gear once. Input passed in process is not checked again. */
 export async function run<I, O>(
   g: Gear<I, O>,
   input: I,
+  options: RunOptions = {},
+): Promise<RunResult<O>> {
+  return (await execute(g, input, options)).result as RunResult<O>;
+}
+
+/** Continue a run from its journal: recorded effects are read back, not redone. */
+export async function resume<I, O>(
+  g: Gear<I, O>,
+  entries: readonly Entry[],
+  options: RunOptions = {},
+): Promise<RunResult<O>> {
+  return (await resumeOutcome(g, entries, options)).result as RunResult<O>;
+}
+
+export async function resumeOutcome(
+  g: Gear<unknown, unknown> | Gear<any, any>,
+  entries: readonly Entry[],
   options: RunOptions,
-): Promise<Result<O>> {
-  const ctx = await open(input, options);
-  if (!("run" in ctx)) return ctx;
-  if (ctx.end !== null) return ctx.end as Result<O>;
-  const start: Address =
-    options.program === undefined ? [] : options.program.at;
-  // at = null means "an on() wrapped around the export": only an on node can stand there
-  if (start === null && g.gear !== "on")
-    return (await close(
-      ctx,
-      failed(
-        "bad_program",
-        "program.at is null but the gear is not an on() wrapper",
-        ctx.run,
-      ),
-    )) as Result<O>;
-  const result = await exec(ctx, g, input, start);
-  return (await close(ctx, result)) as Result<O>;
+): Promise<Outcome> {
+  const trace_id = options.trace_id ?? uuidv7();
+  const refuse = (code: string, message: string, run = "") => ({
+    result: {
+      state: "failed",
+      run,
+      error: envelope(code, message, trace_id),
+    } as const,
+    run,
+    receipt: null,
+  });
+  const bad = entries.findIndex((e) => checkEntry(e) !== null);
+  if (bad >= 0) {
+    return refuse(
+      "journal_unreadable",
+      `entry ${bad + 1}: ${checkEntry(entries[bad])}`,
+    );
+  }
+  const submitted = [...entries]
+    .reverse()
+    .find((e) => e.kind === "state" && e.state === "submitted");
+  if (submitted?.kind !== "state" || submitted.data === undefined) {
+    return refuse("journal_unreadable", "no submitted run in the journal");
+  }
+  const runId = submitted.run;
+  const own = entries.filter((e) => e.run === runId);
+  const data = submitted.data as {
+    input?: unknown;
+    seed?: unknown;
+    writer?: unknown;
+    origin?: Origin;
+    trace_id?: unknown;
+  };
+  const last = [...own].reverse().find((e) => e.kind === "state");
+  const lastReceipt = [...own].reverse().find((e) => e.kind === "receipt");
+  const receiptId = lastReceipt?.kind === "receipt" ? lastReceipt.id : null;
+  if (
+    last?.kind === "state" &&
+    (last.state === "done" ||
+      last.state === "failed" ||
+      last.state === "denied")
+  ) {
+    return {
+      result: recorded(runId, last.state, last.data, trace_id),
+      run: runId,
+      receipt: receiptId,
+    };
+  }
+  const writer = options.module?.ref.hash ?? null;
+  if (data.writer !== writer) {
+    return refuse(
+      "replay_refused",
+      `journal was written by module ${String(data.writer)}, current module is ${String(writer)}`,
+      runId,
+    );
+  }
+  let input: unknown = data.input;
+  if (g.parse) {
+    try {
+      input = g.parse(data.input);
+    } catch (e) {
+      return refuse(
+        "journal_unreadable",
+        `recorded input: ${String(e)}`,
+        runId,
+      );
+    }
+  }
+  return execute(
+    g,
+    input,
+    {
+      ...options,
+      ...(typeof data.seed === "number" ? { seed: data.seed } : {}),
+      ...(data.origin ? { origin: data.origin } : {}),
+      trace_id: typeof data.trace_id === "string" ? data.trace_id : trace_id,
+    },
+    { run: runId, entries: own },
+  );
+}
+
+function recorded(
+  run: string,
+  state: RunState,
+  data: Readonly<Record<string, unknown>> | undefined,
+  trace_id: string,
+): RunResult<unknown> {
+  const env = (key: string) =>
+    (data?.[key] as Envelope | undefined) ?? envelope(state, state, trace_id);
+  switch (state) {
+    case "done":
+      return { state, run, value: data?.value };
+    case "denied":
+      return { state, run, reason: env("reason") };
+    default:
+      return { state: "failed", run, error: env("error") };
+  }
+}
+
+/** Run a gear and also report the run id and its last receipt. */
+export async function execute(
+  g: Gear<any, any>,
+  input: unknown,
+  o: RunOptions,
+  prior?: { readonly run: string; readonly entries: readonly Entry[] },
+): Promise<Outcome> {
+  const runId = prior?.run ?? uuidv7();
+  const trace_id = o.trace_id ?? uuidv7();
+  const seed = o.seed ?? newSeed();
+  const origin: Origin = o.origin ?? {
+    machine: o.machine ?? "local",
+    submitter: "local",
+  };
+  const append = o.journal?.append ?? (() => {});
+  const priorEntries = prior?.entries ?? [];
+  let tick = priorEntries.reduce((m, e) => Math.max(m, e.tick), 0);
+  let lastReceipt: string | null = null;
+  const replays = new Map<number, ReceiptEntry>();
+  for (const e of priorEntries) {
+    if (e.kind !== "receipt") continue;
+    lastReceipt = e.id;
+    if (e.outcome === "ok" || e.outcome === "error") replays.set(e.call, e);
+  }
+  let nextCall = 0;
+  let used = 0;
+  const allowTags = new Set((o.allow ?? []).map((e) => e.tag));
+  const authority: AuthorityData = {
+    allow: [...allowTags],
+    depth: o.depth ?? 4,
+    budget: o.budget ?? null,
+  };
+  const policy = o.policy ?? admitAll;
+  const ports = new Map<string, Port>();
+  for (const p of [...defaultPorts, ...(o.ports ?? [])])
+    ports.set(p.effect.tag, p);
+  let index: ReadonlyMap<BerylxNode<any>, readonly number[]> | undefined;
+  const pathOf = (node: BerylxNode<any>) =>
+    o.module ? (index ??= indexTree(o.module.root)).get(node) : undefined;
+
+  const stamp = () => ({ v: 1 as const, run: runId, tick: ++tick, ts: utc() });
+  const state = (s: RunState, data?: Record<string, unknown>) =>
+    append({ ...stamp(), kind: "state", state: s, ...(data ? { data } : {}) });
+  const receipt = (
+    call: number,
+    tag: string,
+    payload: unknown,
+    outcome: ReceiptEntry["outcome"],
+    grounds: Record<string, unknown>,
+    extra: { raw?: unknown; error?: Envelope },
+  ) => {
+    const id = uuidv7();
+    append({
+      ...stamp(),
+      kind: "receipt",
+      id,
+      prev: lastReceipt,
+      call,
+      tag,
+      payload,
+      outcome,
+      grounds,
+      ...extra,
+    });
+    lastReceipt = id;
+  };
+  const end = (result: RunResult<unknown>): Outcome => {
+    const { state: s, run: _run, ...data } = result;
+    state(s, data);
+    return { result, run: runId, receipt: lastReceipt };
+  };
+
+  if (!prior) {
+    state("submitted", {
+      input,
+      origin,
+      seed,
+      trace_id,
+      writer: o.module?.ref.hash ?? null,
+      module: o.module?.ref ?? null,
+      authority,
+    });
+    const conflict = placementConflict(g.node);
+    if (conflict) {
+      return end({
+        state: "denied",
+        run: runId,
+        reason: envelope(
+          "placement_conflict",
+          `siblings place the same node on ${conflict.sites.join(" and ")}`,
+          trace_id,
+          { ...conflict },
+        ),
+      });
+    }
+    const verdict = judge(policy, {
+      kind: "run",
+      run: runId,
+      origin,
+      module: o.module?.ref ?? null,
+      input,
+    });
+    if (!verdict.admit) {
+      return end({
+        state: "denied",
+        run: runId,
+        reason: envelope(
+          verdict.code ?? "denied_by_policy",
+          verdict.message,
+          trace_id,
+        ),
+      });
+    }
+    state("admitted");
+  }
+  state("running");
+
+  const ctx = (call: number): PortContext => ({
+    run: runId,
+    call,
+    seed,
+    trace_id,
+    sites: o.sites ?? {},
+    ...(o.signal ? { signal: o.signal } : {}),
+    random: () => randomAt(seed, call),
+    suspend: (reason) => ({ suspend: reason }),
+  });
+
+  async function gate(
+    effect: EffectRef<any, any>,
+    given: unknown,
+  ): Promise<unknown> {
+    // Bookkeeping: synchronous, so it is indivisible. Execution happens after it.
+    const payload = given ?? null;
+    const call = nextCall++;
+    const tag = effect.tag;
+    used++;
+    const replay = replays.get(call);
+    if (replay) {
+      if (
+        replay.tag !== tag ||
+        canonical(replay.payload) !== canonical(payload)
+      ) {
+        raise(
+          "fail",
+          envelope(
+            "replay_mismatch",
+            `call ${call} does not match the journal`,
+            trace_id,
+            {
+              call,
+              recorded: { tag: replay.tag, payload: replay.payload },
+              requested: { tag, payload },
+            },
+          ),
+        );
+      }
+      if (replay.outcome === "error") {
+        throw coded(
+          replay.error?.code ?? "effect_failed",
+          replay.error?.message ?? "",
+        );
+      }
+      try {
+        return await effect.decode(replay.raw);
+      } catch (e) {
+        raise(
+          "fail",
+          envelope(
+            "replay_unreadable",
+            `call ${call}: ${String(e)}`,
+            trace_id,
+            { call },
+          ),
+        );
+      }
+    }
+    // Every effect call is journaled as a request, then as a receipt for its result.
+    append({ ...stamp(), kind: "request", call, tag, payload });
+    const grounds: Record<string, unknown> = {
+      authority: { ...authority, used },
+      origin,
+      request_tick: tick,
+    };
+    const deny = (code: string, message: string): never => {
+      const env = envelope(code, message, trace_id, {
+        tag,
+        call,
+        admission: "denied",
+      });
+      receipt(
+        call,
+        tag,
+        payload,
+        "denied",
+        { ...grounds, verdict: { admit: false, code, message } },
+        { error: env },
+      );
+      raise("deny", env);
+    };
+    if (o.signal?.aborted) {
+      receipt(call, tag, payload, "suspended", grounds, {});
+      raise(
+        "suspend",
+        envelope("interrupted", "the run was interrupted", trace_id, { call }),
+      );
+    }
+    if (!allowTags.has(tag))
+      deny("outside_authority", `${tag} is not in the run's allow list`);
+    if (authority.budget !== null && used > authority.budget) {
+      deny("budget_exhausted", `the run may start ${authority.budget} effects`);
+    }
+    if (tag === remote.tag && authority.depth < 1) {
+      deny("depth_exhausted", "the run may not descend to another site");
+    }
+    const verdict = judge(policy, {
+      kind: "effect",
+      run: runId,
+      origin,
+      tag,
+      payload,
+      call,
+      tick,
+    });
+    if (!verdict.admit)
+      deny(verdict.code ?? "denied_by_policy", verdict.message);
+    grounds.verdict = verdict;
+    const port = ports.get(tag)!;
+    let raw: unknown;
+    try {
+      raw = await port.handle(payload, ctx(call));
+    } catch (e) {
+      const env = envelopeOf(e, trace_id, "effect_failed");
+      receipt(call, tag, payload, "error", grounds, { error: env });
+      throw coded(env.code, env.message);
+    }
+    if (isSuspend(raw)) {
+      receipt(call, tag, payload, "suspended", grounds, {});
+      raise(
+        "suspend",
+        envelope("suspended", raw.suspend, trace_id, { call, tag }),
+      );
+    }
+    let value: unknown;
+    try {
+      value = await effect.decode(raw);
+    } catch (e) {
+      const env = envelopeOf(e, trace_id, "effect_answer_invalid");
+      receipt(call, tag, payload, "error", grounds, { raw, error: env });
+      throw coded(env.code, env.message);
+    }
+    receipt(call, tag, payload, "ok", grounds, { raw });
+    return value;
+  }
+
+  let handlers: Darkcore.AsyncHandlerMap = {};
+  const cronControl = async ({
+    node,
+    focus,
+  }: ControlPayload): Promise<Result> => {
+    const meta = metaOf(node);
+    if (meta?.kind !== "cron")
+      throw coded("not_a_cron_node", "cron control on another node");
+    const at = pathOf(meta.child);
+    if (o.arm && at !== undefined) {
+      o.arm({ spec: meta.spec, at, input: focus.toObject() });
+      return ResultOps.ok(focus);
+    }
+    return EffectTree.runSubtreeAsync(meta.child, focus, handlers);
+  };
+  const onControl = async ({
+    node,
+    focus,
+  }: ControlPayload): Promise<Result> => {
+    const meta = metaOf(node);
+    if (meta?.kind !== "on")
+      throw coded("not_an_on_node", "on control on another node");
+    const at = pathOf(meta.child);
+    if (!o.module || at === undefined) {
+      throw coded(
+        "remote_needs_module",
+        "on() runs only gears loaded from a module",
+      );
+    }
+    const submission: Submission = {
+      v: 1,
+      module: o.module.ref,
+      input: focus.toObject(),
+      tree: { at },
+      origin: {
+        machine: o.machine ?? origin.machine,
+        submitter: origin.submitter,
+      },
+      authority: {
+        allow: authority.allow,
+        depth: authority.depth - 1,
+        budget:
+          authority.budget === null
+            ? null
+            : Math.max(0, authority.budget - used - 1),
+      },
+      trace_id,
+    };
+    const outcome = (await gated(remote, {
+      site: meta.site,
+      submission,
+    })) as Outcome;
+    const r = outcome.result;
+    if (r.state === "done") return ResultOps.ok(Focus.of(r.value));
+    const env = r.state === "failed" ? r.error : r.reason;
+    throw coded(
+      `remote_${r.state}`,
+      `${meta.site}: ${env.code}: ${env.message}`,
+    );
+  };
+  // The first denial, suspension or failure decides the run even if a decoder
+  // never awaited the answer that carried it.
+  let raised: Signal | undefined;
+  const gated = (
+    effect: EffectRef<any, any>,
+    payload: unknown,
+  ): Promise<unknown> => {
+    const p = gate(effect, payload);
+    p.catch((e: unknown) => {
+      const s =
+        e !== null && typeof e === "object" ? signals.get(e) : undefined;
+      if (s && !raised) raised = s;
+    });
+    return p;
+  };
+  handlers = EffectTree.asyncRealHandlers({
+    ...Object.fromEntries(
+      [...ports.values()].map((p) => [
+        p.effect.tag,
+        (payload: unknown) => gated(p.effect, payload),
+      ]),
+    ),
+    [CRON.tag]: (payload) => cronControl(payload as ControlPayload),
+    [ON.tag]: (payload) => onControl(payload as ControlPayload),
+  });
+
+  // A running run ends only as suspended, done or failed: an effect denied while
+  // running fails the run (its receipt says denied). "denied" is decided at submission.
+  const signalled = (s: Signal): Outcome =>
+    s.kind === "suspend"
+      ? end({ state: "suspended", run: runId, reason: s.envelope })
+      : end({ state: "failed", run: runId, error: s.envelope });
+  try {
+    const result = await EffectTree.runAsync(g.node, input, handlers);
+    if (raised) return signalled(raised);
+    if (!(result instanceof Err)) {
+      return end({ state: "done", run: runId, value: result.focus.toObject() });
+    }
+    return end({
+      state: "failed",
+      run: runId,
+      error: envelope(result.code, result.message, trace_id, {
+        failedNode: result.failedNode,
+        trace: result.trace,
+      }),
+    });
+  } catch (e) {
+    const s =
+      raised ??
+      (e !== null && typeof e === "object" ? signals.get(e) : undefined);
+    if (s) return signalled(s);
+    return end({
+      state: "failed",
+      run: runId,
+      error: envelopeOf(e, trace_id, "run_failed"),
+    });
+  }
 }

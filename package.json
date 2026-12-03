@@ -37,7 +37,7 @@
     "prepublishOnly": "npm run format:check && npm run check"
   },
   "dependencies": {
-    "@minamorl/darkcore": "^0.1.0"
+    "@minamorl/berylx": "github:minamorl/berylx-ts#74b91d19808158a10bf7a7eabb008ddf98fc1d9d"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
@@ -47,7 +47,7 @@
     "zod": "^4.6.7"
   },
   "license": "MIT",
-  "description": "State machines as the unit of work: composable, admitted, journaled, and placeable on any machine.",
+  "description": "A container that runs berylx tasks: admitted, journaled, replayable, scheduled, and placed on any machine.",
   "homepage": "https://github.com/minamorl/gear-ts#readme",
   "bugs": {
     "url": "https://github.com/minamorl/gear-ts/issues"

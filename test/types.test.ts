@@ -1,76 +1,53 @@
+import { Focus, Task, berylx, type AsyncTask } from "@minamorl/berylx";
 import { describe, expectTypeOf, it } from "vitest";
 import { z } from "zod";
-import { shell } from "../src/effects.ts";
 import {
   cron,
   gear,
-  machine,
   on,
-  par,
   run,
-  seq,
   type Gear,
-  type Result,
+  type RunResult,
 } from "../src/index.ts";
+import { shell } from "../src/effects.ts";
 
-// These checks run in `npm run typecheck` (tsc -p test). The vitest bodies are trivial.
-
-const greet = gear({
-  parse: z.object({ name: z.string() }).parse,
-  run: ({ name }) => ({ shout: name.toUpperCase() }),
-});
-
-const status = gear({
-  run: async ({ repo }: { repo: string }, io) => {
-    const { stdout } = await io(shell, {
-      argv: ["git", "-C", repo, "status", "--short"],
-    });
-    expectTypeOf(stdout).toEqualTypeOf<string>();
-    return { dirty: stdout !== "" };
-  },
-});
-
-const counter = machine({
-  init: ({ limit }: { limit: number }) => ({ n: 0, limit }),
-  step: (s, _event: { tick: number }) =>
-    s.n + 1 >= s.limit ? { done: s.n + 1 } : { next: { ...s, n: s.n + 1 } },
-});
-
-const report = gear({ run: ({ dirty }: { dirty: boolean }) => ({ dirty }) });
+type Order = { user: string; total: number };
+type Summary = { label: string; count: number };
 
 describe("types", () => {
-  it("infers input from parse and output from the return value", () => {
-    expectTypeOf(greet).toEqualTypeOf<
-      Gear<{ name: string }, { shout: string }>
-    >();
-    expectTypeOf(status).toEqualTypeOf<
-      Gear<{ repo: string }, { dirty: boolean }>
-    >();
-    expectTypeOf(counter).toEqualTypeOf<Gear<{ limit: number }, number>>();
-  });
-
-  it("types composition", () => {
-    const nightly = cron(
-      { at: "0 3 * * *", tz: "Asia/Tokyo", overlap: "skip" },
-      on("vultr", seq(status, report)),
+  it("input comes from the lay type and output from the task's return", () => {
+    const summarize = Task.of("summarize", (focus: Focus<Order, []>) =>
+      Focus.of<Summary>({
+        label: focus.at("user").get(),
+        count: focus.at("total").get(),
+      }),
     );
-    expectTypeOf(nightly).toEqualTypeOf<
-      Gear<{ repo: string }, { dirty: boolean }>
+    expectTypeOf(gear(summarize)).toEqualTypeOf<Gear<Order, Summary>>();
+    expectTypeOf(gear(summarize.then(summarize))).toEqualTypeOf<
+      Gear<Order, Order>
     >();
-    const both = par(greet, counter);
-    expectTypeOf(both).toEqualTypeOf<
-      Gear<{ name: string } & { limit: number }, [{ shout: string }, number]>
-    >();
-    // @ts-expect-error greet's output does not fit status's input
-    seq(greet, status);
   });
 
-  it("types run's input and result", () => {
-    const r = run(greet, { name: "Ada" }, { allow: [] });
-    expectTypeOf(r).toEqualTypeOf<Promise<Result<{ shout: string }>>>();
-    // @ts-expect-error the input must match the parse result
-    void run(greet, { name: 1 }, { allow: [] });
-    // @ts-expect-error effects are allowed by value, never by string
-    void run(greet, { name: "Ada" }, { allow: ["gear.shell"] });
+  it("a parse decides the input type of outside values", () => {
+    type Repo = { repo: string };
+    const t = berylx<Repo>().asyncTask("status", async (focus, io) => {
+      const r = await io.perform(shell, { argv: ["true"] });
+      expectTypeOf(r.code).toEqualTypeOf<number>();
+      return focus;
+    });
+    const g = gear(t, { parse: z.object({ repo: z.string() }).parse });
+    expectTypeOf(g).toEqualTypeOf<Gear<{ repo: string }, Repo>>();
+    expectTypeOf(run(g, { repo: "/srv/x" })).toEqualTypeOf<
+      Promise<RunResult<Repo>>
+    >();
+  });
+
+  it("cron and on return berylx nodes over the same state", () => {
+    const t = berylx<Summary>().task("t", (f) => f);
+    const c: AsyncTask<Summary, Summary> = cron({ at: "0 3 * * *" }, t);
+    const o: AsyncTask<Summary, Summary> = on("vultr", t);
+    expectTypeOf(gear(c.then(o))).toEqualTypeOf<Gear<Summary, Summary>>();
+    // @ts-expect-error A node over another state does not compose.
+    c.then(berylx<Order>().task("other", (f) => f));
   });
 });
