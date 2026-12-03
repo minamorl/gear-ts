@@ -26,18 +26,18 @@ export type NodeInput<N> =
     ? TaskInput<N>
     : N extends AsyncTask<any, any>
       ? AsyncTaskInput<N>
-      : N extends BerylxNode<infer S>
+      : N extends BerylxNode<infer S, any>
         ? S
         : never;
 
-/** The output type of a node: R for a task, S for a composition. */
+/** The output type of a node: R, inferred from the task's return or the composition. */
 export type NodeOutput<N> =
   N extends Task<any, any>
     ? TaskOutput<N>
     : N extends AsyncTask<any, any>
       ? AsyncTaskOutput<N>
-      : N extends BerylxNode<infer S>
-        ? S
+      : N extends BerylxNode<any, infer R>
+        ? R
         : never;
 
 export function isGear(value: unknown): value is Gear<unknown, unknown> {
@@ -152,36 +152,38 @@ export const ON = defineEffect<Promise<Result>, ControlPayload>(
   passResult,
 );
 
-function control<S>(
+function control<S, R>(
   name: string,
   effect: typeof CRON,
   meta: GearNodeMeta,
-): AsyncTask<S, S> {
-  const node: AsyncTask<S, S> = AsyncTask.of<S, S>(
+): AsyncTask<S, R> {
+  const node: AsyncTask<S, R> = AsyncTask.of<S, R>(
     name,
-    (focus, io): Promise<Result> => io.perform(effect, { node, focus }),
+    (focus, io): Promise<Result<R>> =>
+      io.perform(effect, { node, focus }) as Promise<Result<R>>,
   );
   Object.defineProperty(node, META, { value: meta });
   return node;
 }
 
-function unwrap<S>(value: BerylxNode<S> | Gear<S, unknown>): BerylxNode<S> {
-  return isGear(value) ? value.node : (value as BerylxNode<S>);
+function unwrap<S, R>(value: BerylxNode<S, R> | Gear<S, R>): BerylxNode<S, R> {
+  return isGear(value) ? value.node : (value as BerylxNode<S, R>);
 }
 
 /**
  * A cron node in a berylx tree. Run directly, it runs its child once; reached in
- * a service, it arms a schedule that runs the child at each time.
+ * a service, it arms a schedule that runs the child at each time. It reads and
+ * yields what its child reads and yields.
  */
-export function cron<S>(
+export function cron<S, R = S>(
   spec: CronSpec,
-  child: BerylxNode<S> | Gear<S, unknown>,
-): AsyncTask<S, S> {
+  child: BerylxNode<S, R> | Gear<S, R>,
+): AsyncTask<S, R> {
   parseCron(spec.at);
   if (spec.tz !== undefined) {
     new Intl.DateTimeFormat("en-US", { timeZone: spec.tz });
   }
-  return control<S>(`cron(${spec.at})`, CRON, {
+  return control<S, R>(`cron(${spec.at})`, CRON, {
     kind: "cron",
     spec: Object.freeze({ ...spec }),
     child: unwrap(child),
@@ -192,15 +194,15 @@ export function cron<S>(
  * An on node in a berylx tree: the child runs on the named site as a separate
  * run, recorded in this run as one effect. The innermost site wins.
  */
-export function on<S>(
+export function on<S, R = S>(
   site: string,
-  child: BerylxNode<S> | Gear<S, unknown>,
-): AsyncTask<S, S> {
+  child: BerylxNode<S, R> | Gear<S, R>,
+): AsyncTask<S, R> {
   const node = unwrap(child);
   if (metaOf(node)?.kind === "on") {
-    return node as AsyncTask<S, S>;
+    return node as AsyncTask<S, R>;
   }
-  return control<S>(`on(${site})`, ON, { kind: "on", site, child: node });
+  return control<S, R>(`on(${site})`, ON, { kind: "on", site, child: node });
 }
 
 // --- the composition tree ------------------------------------------------

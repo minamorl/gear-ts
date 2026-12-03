@@ -22,10 +22,15 @@ describe("types", () => {
         count: focus.at("total").get(),
       }),
     );
+    const tag = berylx<Summary>().task("tag", (focus) =>
+      focus.put("tagged", true),
+    );
     expectTypeOf(gear(summarize)).toEqualTypeOf<Gear<Order, Summary>>();
-    expectTypeOf(gear(summarize.then(summarize))).toEqualTypeOf<
-      Gear<Order, Order>
+    expectTypeOf(gear(summarize.then(tag))).toEqualTypeOf<
+      Gear<Order, Summary & { tagged: boolean }>
     >();
+    // @ts-expect-error The next node reads the previous node's output.
+    summarize.then(summarize);
   });
 
   it("a parse decides the input type of outside values", () => {
@@ -42,11 +47,15 @@ describe("types", () => {
     >();
   });
 
-  it("cron and on return berylx nodes over the same state", () => {
+  it("cron and on return berylx nodes over their child's input and output", () => {
     const t = berylx<Summary>().task("t", (f) => f);
     const c: AsyncTask<Summary, Summary> = cron({ at: "0 3 * * *" }, t);
     const o: AsyncTask<Summary, Summary> = on("vultr", t);
     expectTypeOf(gear(c.then(o))).toEqualTypeOf<Gear<Summary, Summary>>();
+    const tag = berylx<Summary>().task("tag", (f) => f.put("tagged", true));
+    expectTypeOf(cron({ at: "0 3 * * *" }, on("vultr", tag))).toEqualTypeOf<
+      AsyncTask<Summary, Summary & { tagged: boolean }>
+    >();
     // @ts-expect-error A node over another state does not compose.
     c.then(berylx<Order>().task("other", (f) => f));
   });
