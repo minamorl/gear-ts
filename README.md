@@ -11,8 +11,13 @@ up again by replaying it, and a recorded run can be turned back into a routine.
 ## Install
 
 ```sh
-npm install @minamorl/gear
+npm install @minamorl/gear zod
 ```
+
+The examples below use [zod](https://zod.dev) for `parse`. gear does not
+depend on it: any function that takes an unknown value and returns the parsed
+value, or throws, works as `parse`. Install only `@minamorl/gear` if you do not
+use zod.
 
 Requires Node.js 20 or later. Program files written in TypeScript are loaded
 directly by the CLI, which needs a Node.js version that strips types (22.18+
